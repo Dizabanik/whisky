@@ -366,7 +366,8 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
             if (enforce) {
                 int allowed = (opts->release_mode && fn->is_runtime_builtin) ||
                               (pol && pol->allow_trusted_extern &&
-                               (pol->approved_extern_count == 0 || rm_is_extern_approved(pol, fn->name)));
+                               pol->approved_extern_count > 0 &&
+                               rm_is_extern_approved(pol, fn->name));
                 if (!allowed) {
                     snprintf(msg, sizeof(msg), "unlisted extern/FFI dependency '%s'", fn->name ? fn->name : "?");
                     rm_push_violation(arena, &violations, msg);
@@ -441,6 +442,11 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
                 rm_push_violation(arena, &violations, msg);
             }
         }
+    }
+
+    if (enforce && opts->release_mode && !opts->asm_gate_checked) {
+        rm_push_violation(arena, &violations,
+                          "release build requires completed post-optimization asm-gate verification (cannot use --check without emitting an object)");
     }
 
     char mir_sha[65] = "";

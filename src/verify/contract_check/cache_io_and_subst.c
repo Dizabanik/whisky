@@ -608,15 +608,20 @@ void emit_smt_arr_sort(FILE *f, DxSort elem_sort) {
     fputc(')', f);
 }
 
-void emit_smt_arr_zero(FILE *f, DxSort elem_sort) {
-    fputs("((as const ", f);
+const char *emit_smt_arr_zero_sym(Arena *arena, FILE *f, uint32_t *sym_seq, DxSort elem_sort) {
+    /* Emit a universally-quantified constant-zero array instead of `(as const ...)`:
+     * Ethos 0.3.0's Cpc.eo rejects `as const` / `const` in CPC problem references. */
+    char *az = fmt_arena(arena, "_az%u", (*sym_seq)++);
+    char *zi = fmt_arena(arena, "_zi%u", (*sym_seq)++);
+    fprintf(f, "(declare-const %s ", az);
     emit_smt_arr_sort(f, elem_sort);
-    fputs(") ", f);
+    fprintf(f, ")\n(assert (forall ((%s (_ BitVec 64))) (= (select %s %s) ", zi, az, zi);
     if (elem_sort.kind == DX_SORT_BV)
         fprintf(f, "(_ bv0 %u)", elem_sort.width);
     else if (elem_sort.kind == DX_SORT_BOOL)
         fputs("false", f);
-    fputc(')', f);
+    fputs(")))\n", f);
+    return az;
 }
 
 void push_arr_state_subst(Arena *arena, SubstVec *sv, const char *name,

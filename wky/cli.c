@@ -337,10 +337,31 @@ int wky_parse_args(int argc, char **argv, WkyOpts *o) {
     for (; i < argc; ++i) {
         const char *a = argv[i];
         if (after_dashdash) {
-            if (o->cmd == WKY_CMD_RUN || o->cmd == WKY_CMD_TEST)
+            if (o->cmd == WKY_CMD_RUN || o->cmd == WKY_CMD_TEST) {
                 sv_push(&o->run_args, a);
-            else
+            } else {
+                /* Do not allow `--` to smuggle safety-weakening flags past wky guardrails. */
+                if (!strcmp(a, "--draft")) saw_draft = 1;
+                else if (!strcmp(a, "--no-asm-gate")) o->no_asm_gate = 1;
+                else if (!strcmp(a, "--release")) saw_release = 1;
+                else if (!strcmp(a, "--strict-cert") || !strcmp(a, "--strict")) saw_strict = 1;
+                else if (!strcmp(a, "--verify-contracts")) saw_contracts = 1;
+                else if (!strncmp(a, "--bounds-check=", 15)) o->bounds_check = a + 15;
+                else if (saw_release && (!strcmp(a, "--today") || !strncmp(a, "--today=", 8) ||
+                                         !strcmp(a, "--check") || !strcmp(a, "--no-vc-cache") ||
+                                         !strncmp(a, "--lean-fallback=off", 19))) {
+                    if (!strcmp(a, "--today") || !strncmp(a, "--today=", 8) ||
+                        !strcmp(a, "--check") || !strncmp(a, "--lean-fallback=off", 19)) {
+                        fprintf(stderr, "wky: '%s' after '--' is forbidden in release builds\n", a);
+                        return 0;
+                    }
+                } else if (o->cmd == WKY_CMD_BUILD &&
+                           (!strcmp(a, "--bounds-check=never") || !strcmp(a, "--draft"))) {
+                    if (!strcmp(a, "--draft")) saw_draft = 1;
+                    else o->bounds_check = "never";
+                }
                 sv_push(&o->extra_flags, a);
+            }
             continue;
         }
         if (!strcmp(a, "--")) {
@@ -554,6 +575,24 @@ int wky_parse_args(int argc, char **argv, WkyOpts *o) {
             fprintf(stderr, "wky: --contracts cannot weaken --strict\n");
             return 0;
         }
+        if (o->no_asm_gate) {
+            fprintf(stderr, "wky: --no-asm-gate is forbidden with --strict\n");
+            return 0;
+        }
+        if (o->bounds_check && !strcmp(o->bounds_check, "never")) {
+            fprintf(stderr, "wky: --bounds-check=never is forbidden with --strict\n");
+            return 0;
+        }
+    }
+    if (o->cmd != WKY_CMD_STILL && !saw_draft && o->profile != WKY_VERIFY_DRAFT &&
+        o->bounds_check && !strcmp(o->bounds_check, "never")) {
+        fprintf(stderr, "wky: --bounds-check=never requires --draft (use `wky still ...` to bypass)\n");
+        return 0;
+    }
+    if (o->cmd != WKY_CMD_STILL && saw_draft && o->profile != WKY_VERIFY_DRAFT &&
+        !saw_release && !saw_strict) {
+        fprintf(stderr, "wky: pass --draft directly (not via '--') so wky applies the draft profile safely\n");
+        return 0;
     }
     return 1;
 }

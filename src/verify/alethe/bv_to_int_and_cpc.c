@@ -260,7 +260,7 @@ static char *b2i_try_mul_no_ovf(B2ICtx *ctx, const char *lhs, size_t llen,
                                                 if (!ta || !tb || !ctx->ok) { free(ta); free(tb); ctx->ok = 0; return NULL; }
                                                 if (sa.kind == B2IS_BV && sb.kind == B2IS_BV && sa.width == zw && sb.width == zw) {
                                                     if (!sa.is_const && !sb.is_const) ctx->has_nonlinear = 1;
-                                                    char mb[48]; fmt_pow2(zw, mb);
+                                                    char mb[96]; fmt_pow2_256(zw, mb);
                                                     char *out = NULL; size_t osz = 0;
                                                     FILE *f = open_memstream(&out, &osz);
                                                     if (!f) { free(ta); free(tb); ctx->ok = 0; return NULL; }
@@ -335,7 +335,7 @@ static char *b2i_try_mul_no_ovf(B2ICtx *ctx, const char *lhs, size_t llen,
         FILE *f = open_memstream(&out, &osz);
         if (!f) { free(ta); free(tb); ctx->ok = 0; return NULL; }
         if (se) {
-            char hb[48]; fmt_pow2(w - 1u, hb);
+            char hb[96]; fmt_pow2_256(w - 1u, hb);
             if (ctx->signed_mode) {
                 fprintf(f, "(and (<= (- 0 %s) (* %s %s)) (< (* %s %s) %s))",
                         hb, ta, tb, ta, tb, hb);
@@ -346,7 +346,7 @@ static char *b2i_try_mul_no_ovf(B2ICtx *ctx, const char *lhs, size_t llen,
                         ctx->prefix, w, ta, ctx->prefix, w, tb, hb);
             }
         } else {
-            char mb[48]; fmt_pow2(w, mb);
+            char mb[96]; fmt_pow2_256(w, mb);
             fprintf(f, "(< (* %s %s) %s)", ta, tb, mb);
         }
         fclose(f);
@@ -469,15 +469,15 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             FILE *f = open_memstream(&out, &osz);
             if (!f) { free(ae); ctx->ok = 0; return NULL; }
             if (hi == as.width - 1u) {
-                char lb[48]; fmt_pow2((uint32_t)lo, lb);
+                char lb[96]; fmt_pow2_256((uint32_t)lo, lb);
                 fprintf(f, "(div %s %s)", ae, lb);
             } else if (lo == 0) {
-                char mb[48]; fmt_pow2(nw, mb);
+                char mb[96]; fmt_pow2_256(nw, mb);
                 fprintf(f, "(mod %s %s)", ae, mb);
             } else {
-                char lb[48], mb[48];
-                fmt_pow2((uint32_t)lo, lb);
-                fmt_pow2(nw, mb);
+                char lb[96], mb[96];
+                fmt_pow2_256((uint32_t)lo, lb);
+                fmt_pow2_256(nw, mb);
                 fprintf(f, "(mod (div %s %s) %s)", ae, lb, mb);
             }
             fclose(f);
@@ -947,10 +947,10 @@ static char *smt_bv_to_int_exact(const char *src) {
                 fputs(")\n", bf);
                 if (rs.kind == B2IS_BV) {
                     if (ctx.signed_mode) {
-                        char hb[48]; fmt_pow2(rs.width - 1u, hb);
+                        char hb[96]; fmt_pow2_256(rs.width - 1u, hb);
                         fprintf(bf, "(assert (and (<= (- 0 %s) %s) (< %s %s)))\n", hb, c->name, c->name, hb);
                     } else {
-                        char mbuf[48]; fmt_pow2(rs.width, mbuf);
+                        char mbuf[96]; fmt_pow2_256(rs.width, mbuf);
                         fprintf(bf, "(assert (and (<= 0 %s) (< %s %s)))\n", c->name, c->name, mbuf);
                     }
                 }
@@ -1002,11 +1002,11 @@ static char *smt_bv_to_int_exact(const char *src) {
             for (uint32_t r = 0; r < ctx.rcnt; ++r) {
                 uint32_t w = ctx.rngs[r].width;
                 if (ctx.signed_mode) {
-                    char hb[48]; fmt_pow2(w - 1u, hb);
+                    char hb[96]; fmt_pow2_256(w - 1u, hb);
                     fprintf(bf, "(assert (and (<= (- 0 %s) %s) (< %s %s)))\n",
                             hb, ctx.rngs[r].term, ctx.rngs[r].term, hb);
                 } else {
-                    char mb[48]; fmt_pow2(w, mb);
+                    char mb[96]; fmt_pow2_256(w, mb);
                     fprintf(bf, "(assert (and (<= 0 %s) (< %s %s)))\n",
                             ctx.rngs[r].term, ctx.rngs[r].term, mb);
                 }

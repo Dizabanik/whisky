@@ -473,6 +473,7 @@ typedef struct {
     IndExpr *nat_base;
     IndExpr *nat_step;
     long long nat_base_hi;
+    int nat_base_eq;
     int uses_strong_step;
     int returns_enum;
 } IndSpecDef;
@@ -591,8 +592,15 @@ static int ind_parse_enum_or_helper_spec(Arena *arena, const MirModule *mod, con
             snprintf(err, err_cap, "unknown constructor '%s' in spec fn '%s'", vn, sf->name);
             return 0;
         }
-        for (uint32_t vi = 0; vi < en->variant_count; ++vi)
-            if (!strcmp(en->variants[vi].name, vn)) covered[vi] = 1;
+        for (uint32_t vi = 0; vi < en->variant_count; ++vi) {
+            if (!strcmp(en->variants[vi].name, vn)) {
+                if (covered[vi]) {
+                    snprintf(err, err_cap, "duplicate constructor '%s' in match of spec fn '%s'", vn, sf->name);
+                    return 0;
+                }
+                covered[vi] = 1;
+            }
+        }
         IndArm *arm = ind_def_arm_push(arena, out);
         arm->variant_name = vn;
         ind_ws(&ip);
@@ -713,16 +721,20 @@ static int ind_parse_nat_spec_ex(Arena *arena, const MirFunc *sf,
             (strcmp(cop, "<") != 0 || cval > 0)) {
             mp = cl->name; base_is_lhs = 1;
             out->nat_base_hi = !strcmp(cop, "<") ? (cval - 1) : cval;
+            out->nat_base_eq = !strcmp(cop, "==");
         } else if (!strcmp(cop, "==") && cr->kind == IND_VAR && ind_parse_small_pos_int(cl, &cval)) {
             mp = cr->name; base_is_lhs = 1; out->nat_base_hi = cval;
+            out->nat_base_eq = 1;
         }
     } else if (!strcmp(cop, "!=") || !strcmp(cop, ">") || !strcmp(cop, ">=")) {
         if (cl->kind == IND_VAR && ind_parse_small_pos_int(cr, &cval) &&
             (strcmp(cop, ">=") != 0 || cval > 0)) {
             mp = cl->name; base_is_lhs = 0;
             out->nat_base_hi = !strcmp(cop, ">=") ? (cval - 1) : cval;
+            out->nat_base_eq = !strcmp(cop, "!=");
         } else if (!strcmp(cop, "!=") && cr->kind == IND_VAR && ind_parse_small_pos_int(cl, &cval)) {
             mp = cr->name; base_is_lhs = 0; out->nat_base_hi = cval;
+            out->nat_base_eq = 1;
         }
     }
     if (mp) {
@@ -806,6 +818,7 @@ static int ind_arg_strictly_decreases(const IndExpr *arg, const char *match_para
 }
 
 static int check_nat_rec_expr_ex(const IndExpr *e, const char *self_name,
+                                 const IndSpecDef *defs, uint32_t def_cnt,
                                  const char *const *scc_names, uint32_t scc_cnt,
                                  const char *match_param, uint32_t match_pidx,
                                  long long base_hi, int shadowed, int *used_strong,
@@ -813,11 +826,11 @@ static int check_nat_rec_expr_ex(const IndExpr *e, const char *self_name,
                                  char *err, size_t err_cap) {
     if (!e) return 1;
     if (e->kind == IND_LET) {
-        if (!check_nat_rec_expr_ex(e->lhs, self_name, scc_names, scc_cnt,
+        if (!check_nat_rec_expr_ex(e->lhs, self_name, defs, def_cnt, scc_names, scc_cnt,
                                    match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap))
             return 0;
         int sh = shadowed || (e->name && !strcmp(e->name, match_param));
-        return check_nat_rec_expr_ex(e->rhs, self_name, scc_names, scc_cnt,
+        return check_nat_rec_expr_ex(e->rhs, self_name, defs, def_cnt, scc_names, scc_cnt,
                                      match_param, match_pidx, base_hi, sh, used_strong, is_nested_out, err, err_cap);
     }
     if (e->kind == IND_CALL) {
@@ -836,26 +849,49 @@ static int check_nat_rec_expr_ex(const IndExpr *e, const char *self_name,
                     return 0;
                 }
             }
-            int ok = !shadowed && e->arg_cnt > match_pidx &&
-                     ind_arg_strictly_decreases(e->args[match_pidx], match_param, base_hi, used_strong);
+            uint32_t callee_pidx = match_pidx;
+            if (defs && e->name && strcmp(e->name, self_name) != 0) {
+                int found_callee = 0;
+                for (uint32_t di = 0; di < def_cnt; ++di) {
+                    if (defs[di].fn && defs[di].fn->name && !strcmp(defs[di].fn->name, e->name)) {
+                        if (!defs[di].is_nat_rec) {
+                            snprintf(err, err_cap,
+                                     "non-structural mutual Nat recursion in '%s': callee '%s' lacks a Nat base/step measure",
+                                     self_name, e->name);
+                            return 0;
+                        }
+                        callee_pidx = defs[di].match_pidx;
+                        found_callee = 1;
+                        break;
+                    }
+                }
+                if (!found_callee) {
+                    snprintf(err, err_cap,
+                             "non-structural mutual Nat recursion in '%s': unknown cycle peer '%s'",
+                             self_name, e->name);
+                    return 0;
+                }
+            }
+            int ok = !shadowed && e->arg_cnt > callee_pidx &&
+                     ind_arg_strictly_decreases(e->args[callee_pidx], match_param, base_hi, used_strong);
             if (!ok) {
                 snprintf(err, err_cap,
                          "non-structural Nat recursion in '%s': recursive call '%s' arg %u must strictly decrease `%s` (`%s - c` with 1 <= c <= %lld or `%s / c` with c >= 2)",
-                         self_name, e->name, match_pidx, match_param, match_param, base_hi + 1, match_param);
+                         self_name, e->name, callee_pidx, match_param, match_param, base_hi + 1, match_param);
                 return 0;
             }
         }
         for (uint32_t i = 0; i < e->arg_cnt; ++i)
-            if (!check_nat_rec_expr_ex(e->args[i], self_name, scc_names, scc_cnt,
+            if (!check_nat_rec_expr_ex(e->args[i], self_name, defs, def_cnt, scc_names, scc_cnt,
                                        match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap))
                 return 0;
         return 1;
     }
-    return check_nat_rec_expr_ex(e->cond, self_name, scc_names, scc_cnt,
+    return check_nat_rec_expr_ex(e->cond, self_name, defs, def_cnt, scc_names, scc_cnt,
                                  match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap) &&
-           check_nat_rec_expr_ex(e->lhs, self_name, scc_names, scc_cnt,
+           check_nat_rec_expr_ex(e->lhs, self_name, defs, def_cnt, scc_names, scc_cnt,
                                  match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap) &&
-           check_nat_rec_expr_ex(e->rhs, self_name, scc_names, scc_cnt,
+           check_nat_rec_expr_ex(e->rhs, self_name, defs, def_cnt, scc_names, scc_cnt,
                                  match_param, match_pidx, base_hi, shadowed, used_strong, is_nested_out, err, err_cap);
 }
 
@@ -1407,24 +1443,49 @@ static int ind_collect_nat_specs_checked(Arena *arena, const MirModule *mod, Mir
                                  "induction", spec_names->names[i], NULL, err_buf);
             return 0;
         }
+        if (defs[i].is_nat_rec && defs[i].nat_base_eq && defs[i].nat_base_hi > 0) {
+            snprintf(err_buf, err_cap,
+                     "Nat @induction base case in '%s' checks exact equality '%s == %lld', which does not cover 0..%lld (use '<=' or '<')",
+                     sf->name, defs[i].match_param, defs[i].nat_base_hi, defs[i].nat_base_hi - 1);
+            record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
+                                 "termination", sf->name, NULL, err_buf);
+            return 0;
+        }
         if (defs[i].nat_base_hi > 0 && used_strong_out) *used_strong_out = 1;
-        if (defs[i].is_nat_rec) {
-            if (ind_expr_calls_any(defs[i].nat_base, peers.names, peers.count)) {
-                snprintf(err_buf, err_cap,
-                         "non-structural Nat recursion in '%s': base branch must not call itself or its cycle peer",
-                         sf->name);
-                record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
-                                     "termination", sf->name, NULL, err_buf);
-                return 0;
+    }
+    /* Pass 2: verify every recursive call against its CALLEE's match_pidx. */
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!defs[i].is_nat_rec) continue;
+        const MirFunc *sf = defs[i].fn;
+        IndNameVec peers = {0};
+        if (in_cycle[i]) {
+            for (uint32_t j = 0; j < n; ++j) {
+                if (j == i || in_cycle[j]) {
+                    if (peers.count == peers.cap) {
+                        uint32_t nc = peers.cap ? peers.cap * 2u : 4u;
+                        const char **nn = arena_alloc(arena, sizeof(*nn) * nc);
+                        if (peers.count) memcpy(nn, peers.names, sizeof(*nn) * peers.count);
+                        peers.names = nn; peers.cap = nc;
+                    }
+                    peers.names[peers.count++] = spec_names->names[j];
+                }
             }
-            if (!check_nat_rec_expr_ex(defs[i].nat_step, sf->name, peers.names, peers.count,
-                                       defs[i].match_param, defs[i].match_pidx,
-                                       defs[i].nat_base_hi, 0, used_strong_out, is_nested_out,
-                                       err_buf, err_cap)) {
-                record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
-                                     "termination", sf->name, NULL, err_buf);
-                return 0;
-            }
+        }
+        if (ind_expr_calls_any(defs[i].nat_base, peers.names, peers.count)) {
+            snprintf(err_buf, err_cap,
+                     "non-structural Nat recursion in '%s': base branch must not call itself or its cycle peer",
+                     sf->name);
+            record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
+                                 "termination", sf->name, NULL, err_buf);
+            return 0;
+        }
+        if (!check_nat_rec_expr_ex(defs[i].nat_step, sf->name, defs, n, peers.names, peers.count,
+                                   defs[i].match_param, defs[i].match_pidx,
+                                   defs[i].nat_base_hi, 0, used_strong_out, is_nested_out,
+                                   err_buf, err_cap)) {
+            record_contract_diag(arena, diag_out, mod, fn->name, sf->line, sf->col,
+                                 "termination", sf->name, NULL, err_buf);
+            return 0;
         }
     }
     (void)ind_find_spec_idx;
@@ -1689,6 +1750,18 @@ static void lf_expr(LfGoal *g, const IndExpr *e) {
             /* Lean division is total. Never discharge an unchecked divisor. */
             g->failed = 1;
             return;
+        } else if (g->use_int && !strcmp(op, "/")) {
+            fputs("(Int.tdiv ", out);
+            lf_expr(g, e->lhs);
+            fputc(' ', out);
+            lf_expr(g, e->rhs);
+            break;
+        } else if (g->use_int && !strcmp(op, "%")) {
+            fputs("(Int.tmod ", out);
+            lf_expr(g, e->lhs);
+            fputc(' ', out);
+            lf_expr(g, e->rhs);
+            break;
         }
         fputc('(', out);
         lf_expr(g, e->lhs);
@@ -2293,6 +2366,28 @@ WkyContractStatus verify_induction_proof(Arena *arena, const MirModule *mod, Mir
             IndSpecDef *nd = arena_alloc(arena, sizeof(*nd) * spec_names.count);
             memcpy(nd, defs, sizeof(*nd) * (si + 1));
             defs = nd;
+        }
+    }
+    /* Reject mutual recursion among non-`match` enum helper spec fns (would emit inconsistent axioms). */
+    for (uint32_t si = 0; si < spec_names.count; ++si) {
+        if (!defs[si].is_nonrec) continue;
+        IndNameVec reach = {0};
+        ind_collect_callees(arena, defs[si].simple_body, mod, &reach);
+        for (uint32_t r = 0; r < reach.count; ++r) {
+            if (!strcmp(reach.names[r], spec_names.names[si])) {
+                snprintf(err_buf, err_cap,
+                         "cyclic non-match spec helper '%s' is forbidden for enum @induction",
+                         spec_names.names[si]);
+                record_contract_diag(arena, diag_out, mod, fn->name, fn->line, fn->col,
+                                     "termination", spec_names.names[si], NULL, err_buf);
+                return WKY_CONTRACT_VIOLATED;
+            }
+            for (uint32_t dj = 0; dj < spec_names.count; ++dj) {
+                if (defs[dj].is_nonrec && !strcmp(spec_names.names[dj], reach.names[r])) {
+                    ind_collect_callees(arena, defs[dj].simple_body, mod, &reach);
+                    break;
+                }
+            }
         }
     }
 

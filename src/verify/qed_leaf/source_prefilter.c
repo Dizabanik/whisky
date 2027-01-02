@@ -19,19 +19,74 @@ int file_sha256_hex(const char *path, char out_hex[65]) {
     return 1;
 }
 
-/* Strip Lean `--` line comments, nested `/- ... -/` block comments, and string
- * literals so prose cannot trigger false positives while code/attributes are
- * ALWAYS scanned. */
+static int qed_is_ident_ch(unsigned char c) {
+    return isalnum(c) || c == '_' || c == '.' || c == '\'';
+}
+
+static size_t qed_match_char_lit(const char *src, size_t n, size_t i) {
+    if (i >= n || src[i] != '\'') return 0;
+    if (i > 0 && qed_is_ident_ch((unsigned char)src[i - 1])) return 0;
+    size_t j = i + 1;
+    if (j >= n || src[j] == '\n' || src[j] == '\r') return 0;
+    if (src[j] == '\\') {
+        j++;
+        if (j >= n) return 0;
+        if (src[j] == 'x' && j + 2 < n) j += 3;
+        else if (src[j] == 'u' && j + 4 < n) j += 5;
+        else if (src[j] == 'U' && j + 8 < n) j += 9;
+        else j++;
+    } else {
+        unsigned char c = (unsigned char)src[j];
+        if ((c & 0xE0) == 0xC0 && j + 1 < n) j += 2;
+        else if ((c & 0xF0) == 0xE0 && j + 2 < n) j += 3;
+        else if ((c & 0xF8) == 0xF0 && j + 3 < n) j += 4;
+        else j++;
+    }
+    if (j < n && src[j] == '\'') return (j + 1) - i;
+    return 0;
+}
+
+/* Strip Lean `--` line comments, nested `/- ... -/` block comments, char
+ * literals, guillemets, and string literals while continuing to scan code
+ * inside `s!"...{...}..."` interpolations. */
 char *strip_lean_comments_and_strings(const char *src) {
     size_t n = strlen(src);
     char *out = malloc(n + 1);
     if (!out) return NULL;
     size_t j = 0;
     int block_depth = 0;
+    int in_str = 0;
+    int str_interp = 0;
+    int interp_braces[32];
+    int interp_depth = 0;
     for (size_t i = 0; i < n; ) {
         if (block_depth > 0) {
             if (src[i] == '/' && i + 1 < n && src[i + 1] == '-') { block_depth++; i += 2; continue; }
             if (src[i] == '-' && i + 1 < n && src[i + 1] == '/') { block_depth--; i += 2; continue; }
+            if (src[i] == '\n') out[j++] = '\n';
+            i++;
+            continue;
+        }
+        if (in_str) {
+            if (src[i] == '\\' && i + 1 < n) {
+                if (src[i + 1] == '\n') out[j++] = '\n';
+                i += 2;
+                continue;
+            }
+            if (str_interp && src[i] == '{' && interp_depth < 32) {
+                interp_braces[interp_depth++] = 0;
+                in_str = 0;
+                out[j++] = ' ';
+                i++;
+                continue;
+            }
+            if (src[i] == '"') {
+                in_str = 0;
+                str_interp = 0;
+                out[j++] = ' ';
+                i++;
+                continue;
+            }
             if (src[i] == '\n') out[j++] = '\n';
             i++;
             continue;
@@ -41,14 +96,37 @@ char *strip_lean_comments_and_strings(const char *src) {
             while (i < n && src[i] != '\n') i++;
             continue;
         }
-        if (src[i] == '"') {
-            i++;
-            while (i < n && src[i] != '"') {
-                if (src[i] == '\\' && i + 1 < n) i += 2;
-                else i++;
+        if (interp_depth > 0) {
+            if (src[i] == '{') { interp_braces[interp_depth - 1]++; out[j++] = src[i++]; continue; }
+            if (src[i] == '}') {
+                if (interp_braces[interp_depth - 1] == 0) {
+                    interp_depth--;
+                    in_str = 1;
+                    str_interp = 1;
+                    out[j++] = ' ';
+                    i++;
+                    continue;
+                }
+                interp_braces[interp_depth - 1]--;
+                out[j++] = src[i++];
+                continue;
             }
-            if (i < n) i++;
+        }
+        size_t clen = qed_match_char_lit(src, n, i);
+        if (clen > 0) { out[j++] = ' '; i += clen; continue; }
+        if (src[i] == 's' && i + 2 < n && src[i + 1] == '!' && src[i + 2] == '"' &&
+            (i == 0 || !qed_is_ident_ch((unsigned char)src[i - 1]))) {
             out[j++] = ' ';
+            in_str = 1;
+            str_interp = 1;
+            i += 3;
+            continue;
+        }
+        if (src[i] == '"') {
+            out[j++] = ' ';
+            in_str = 1;
+            str_interp = 0;
+            i++;
             continue;
         }
         if ((unsigned char)src[i] == 0xC2 && i + 1 < n &&

@@ -115,12 +115,13 @@ void wky_setup_strict_tool_env(const char *still_path, int verbose) {
     int need_sig = (!getenv("WKY_ETHOS_CPC_SIG") || !*getenv("WKY_ETHOS_CPC_SIG"));
     if (!need_cvc5 && !need_ethos && !need_sig) return;
 
-    /* Check repo root relative to still_path (e.g. build-cmake/still -> ..) and cwd. */
+    /* Check repo root relative to still_path (e.g. build-cmake/still -> ..).
+     * Never search cwd "." so an untrusted directory cannot spoof cvc5/ethos/Cpc.eo. */
     char *still_dir = wky_dirname_dup(still_path);
     char *still_parent = wky_dirname_dup(still_dir);
-    const char *roots[3] = { still_parent, still_dir, "." };
+    const char *roots[2] = { still_parent, still_dir };
 
-    for (int ri = 0; ri < 3; ++ri) {
+    for (int ri = 0; ri < 2; ++ri) {
         const char *r = roots[ri];
         if (!r || !*r) continue;
         if (need_cvc5) {

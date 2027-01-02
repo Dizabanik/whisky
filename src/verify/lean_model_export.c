@@ -4017,18 +4017,76 @@ static char *lm_read_file(const char *path, size_t *sz_out) {
     return buf;
 }
 
-/* Strip Lean `--` line comments, nested `/- ... -/` block comments, and replace
- * string literals with `""` so keyword scanning ignores docs/comments/strings. */
+static int lm_is_ident_ch(unsigned char c) {
+    return isalnum(c) || c == '_' || c == '.' || c == '\'';
+}
+
+/* Match a Lean 4 character literal starting at src[i] == '\'' so `'"'` does
+ * not desync string scanning, while leaving identifier primes like `x'` intact. */
+static size_t lm_match_char_lit(const char *src, size_t n, size_t i) {
+    if (i >= n || src[i] != '\'') return 0;
+    if (i > 0 && lm_is_ident_ch((unsigned char)src[i - 1])) return 0;
+    size_t j = i + 1;
+    if (j >= n || src[j] == '\n' || src[j] == '\r') return 0;
+    if (src[j] == '\\') {
+        j++;
+        if (j >= n) return 0;
+        if (src[j] == 'x' && j + 2 < n) j += 3;
+        else if (src[j] == 'u' && j + 4 < n) j += 5;
+        else if (src[j] == 'U' && j + 8 < n) j += 9;
+        else j++;
+    } else {
+        unsigned char c = (unsigned char)src[j];
+        if ((c & 0xE0) == 0xC0 && j + 1 < n) j += 2;
+        else if ((c & 0xF0) == 0xE0 && j + 2 < n) j += 3;
+        else if ((c & 0xF8) == 0xF0 && j + 3 < n) j += 4;
+        else j++;
+    }
+    if (j < n && src[j] == '\'') return (j + 1) - i;
+    return 0;
+}
+
+/* Strip Lean `--` line comments, nested `/- ... -/` block comments, char
+ * literals, guillemets, and string literals while continuing to scan code
+ * inside `s!"...{...}..."` interpolations. */
 static char *lm_strip_comments_and_strings(const char *src) {
     size_t n = strlen(src);
     char *out = malloc(n + 1);
     if (!out) return NULL;
     size_t o = 0, i = 0;
     int block_depth = 0;
+    int in_str = 0;
+    int str_interp = 0;
+    int interp_braces[32];
+    int interp_depth = 0;
     while (i < n) {
         if (block_depth > 0) {
             if (src[i] == '/' && i + 1 < n && src[i + 1] == '-') { block_depth++; i += 2; continue; }
             if (src[i] == '-' && i + 1 < n && src[i + 1] == '/') { block_depth--; i += 2; continue; }
+            if (src[i] == '\n') out[o++] = '\n';
+            i++;
+            continue;
+        }
+        if (in_str) {
+            if (src[i] == '\\' && i + 1 < n) {
+                if (src[i + 1] == '\n') out[o++] = '\n';
+                i += 2;
+                continue;
+            }
+            if (str_interp && src[i] == '{' && interp_depth < 32) {
+                interp_braces[interp_depth++] = 0;
+                in_str = 0;
+                out[o++] = ' ';
+                i++;
+                continue;
+            }
+            if (src[i] == '"') {
+                in_str = 0;
+                str_interp = 0;
+                out[o++] = ' ';
+                i++;
+                continue;
+            }
             if (src[i] == '\n') out[o++] = '\n';
             i++;
             continue;
@@ -4040,16 +4098,46 @@ static char *lm_strip_comments_and_strings(const char *src) {
         if (src[i] == '/' && i + 1 < n && src[i + 1] == '-') {
             block_depth = 1; i += 2; continue;
         }
+        if (interp_depth > 0) {
+            if (src[i] == '{') { interp_braces[interp_depth - 1]++; out[o++] = src[i++]; continue; }
+            if (src[i] == '}') {
+                if (interp_braces[interp_depth - 1] == 0) {
+                    interp_depth--;
+                    in_str = 1;
+                    str_interp = 1;
+                    out[o++] = ' ';
+                    i++;
+                    continue;
+                }
+                interp_braces[interp_depth - 1]--;
+                out[o++] = src[i++];
+                continue;
+            }
+        }
+        size_t clen = lm_match_char_lit(src, n, i);
+        if (clen > 0) {
+            out[o++] = ' ';
+            i += clen;
+            continue;
+        }
+        if (src[i] == 's' && i + 2 < n && src[i + 1] == '!' && src[i + 2] == '"' &&
+            (i == 0 || !lm_is_ident_ch((unsigned char)src[i - 1]))) {
+            out[o++] = ' ';
+            in_str = 1;
+            str_interp = 1;
+            i += 3;
+            continue;
+        }
         if (src[i] == '"') {
             out[o++] = ' ';
+            in_str = 1;
+            str_interp = 0;
             i++;
-            while (i < n && src[i] != '"') {
-                if (src[i] == '\\' && i + 1 < n) { i += 2; continue; }
-                if (src[i] == '\n') out[o++] = '\n';
-                i++;
-            }
-            if (i < n) i++;
-            out[o++] = ' ';
+            continue;
+        }
+        if ((unsigned char)src[i] == 0xC2 && i + 1 < n &&
+            ((unsigned char)src[i + 1] == 0xAB || (unsigned char)src[i + 1] == 0xBB)) {
+            i += 2;
             continue;
         }
         out[o++] = src[i++];
@@ -4071,57 +4159,107 @@ static int lm_has_word(const char *src, const char *kw) {
     return 0;
 }
 
-static void lm_append_axiom_prints(FILE *cf, const char *stripped) {
-    char ns_stack[16][128];
-    int ns_depth = 0;
+static int lm_skip_attr_block(const char **pp) {
+    const char *p = *pp;
+    if (p[0] != '@' || p[1] != '[') return 0;
+    p += 2;
+    int depth = 1;
+    while (*p && depth > 0) {
+        if (*p == '[') depth++;
+        else if (*p == ']') depth--;
+        p++;
+    }
+    *pp = p;
+    return 1;
+}
+
+static int lm_append_axiom_prints(FILE *cf, const char *stripped, int forbid_private,
+                                  int *printed_out, char *err_buf, size_t err_cap) {
+    struct { char name[128]; int is_ns; } scope_stack[32];
+    int scope_depth = 0;
+    int printed = 0;
     const char *p = stripped;
     while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ';') p++;
         if (!*p) break;
-        const char *line_start = p;
+        const char *stmt_end = p;
+        while (*stmt_end && *stmt_end != '\n' && *stmt_end != ';') stmt_end++;
+        /* Skip leading @[...] attributes so `@[simp] theorem foo` is still audited. */
+        while (lm_skip_attr_block(&p)) {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            stmt_end = p;
+            while (*stmt_end && *stmt_end != '\n' && *stmt_end != ';') stmt_end++;
+        }
         if (strncmp(p, "namespace", 9) == 0 && (p[9] == ' ' || p[9] == '\t')) {
             p += 9;
             while (*p == ' ' || *p == '\t') p++;
             const char *ns = p;
             while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') p++;
-            if (p > ns && ns_depth < 16) {
+            if (p > ns && scope_depth < 32) {
                 size_t l = (size_t)(p - ns);
                 if (l > 127) l = 127;
-                memcpy(ns_stack[ns_depth], ns, l);
-                ns_stack[ns_depth][l] = '\0';
-                ns_depth++;
+                memcpy(scope_stack[scope_depth].name, ns, l);
+                scope_stack[scope_depth].name[l] = '\0';
+                scope_stack[scope_depth].is_ns = 1;
+                scope_depth++;
             }
-        } else if (strncmp(p, "end", 3) == 0 && (p[3] == '\0' || p[3] == ' ' || p[3] == '\t' || p[3] == '\r' || p[3] == '\n')) {
-            if (ns_depth > 0) ns_depth--;
+        } else if (strncmp(p, "section", 7) == 0 &&
+                   (p[7] == '\0' || p[7] == ' ' || p[7] == '\t' || p[7] == '\r' || p[7] == '\n' || p[7] == ';')) {
+            if (scope_depth < 32) {
+                scope_stack[scope_depth].name[0] = '\0';
+                scope_stack[scope_depth].is_ns = 0;
+                scope_depth++;
+            }
+        } else if (strncmp(p, "end", 3) == 0 &&
+                   (p[3] == '\0' || p[3] == ' ' || p[3] == '\t' || p[3] == '\r' || p[3] == '\n' || p[3] == ';')) {
+            if (scope_depth > 0) scope_depth--;
         } else {
-            int is_thm = 0;
-            if (strncmp(p, "private", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) {
-                p += 7;
+            int saw_private = 0;
+            for (;;) {
                 while (*p == ' ' || *p == '\t') p++;
-                if ((strncmp(p, "theorem", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) ||
-                    (strncmp(p, "lemma", 5) == 0 && (p[5] == ' ' || p[5] == '\t')))
-                    is_thm = 0; /* private theorem cannot be #print axioms at top level */
-            } else if (strncmp(p, "theorem", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) {
+                if (lm_skip_attr_block(&p)) continue;
+                if (strncmp(p, "private", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) {
+                    saw_private = 1; p += 7; continue;
+                }
+                if (strncmp(p, "protected", 9) == 0 && (p[9] == ' ' || p[9] == '\t')) {
+                    p += 9; continue;
+                }
+                if (strncmp(p, "noncomputable", 13) == 0 && (p[13] == ' ' || p[13] == '\t')) {
+                    p += 13; continue;
+                }
+                break;
+            }
+            int is_thm = 0;
+            if (strncmp(p, "theorem", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) {
                 p += 7; is_thm = 1;
             } else if (strncmp(p, "lemma", 5) == 0 && (p[5] == ' ' || p[5] == '\t')) {
                 p += 5; is_thm = 1;
             }
             if (is_thm) {
-                while (*p == ' ' || *p == '\t') p++;
-                const char *ns = p;
-                while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') p++;
-                if (p > ns) {
-                    fputs("\n#print axioms ", cf);
-                    for (int d = 0; d < ns_depth; ++d)
-                        fprintf(cf, "%s.", ns_stack[d]);
-                    fwrite(ns, 1, (size_t)(p - ns), cf);
-                    fputc('\n', cf);
+                if (saw_private && forbid_private) {
+                    snprintf(err_buf, err_cap,
+                             "lean-model-verify: private theorem/lemma cannot be audited via #print axioms; remove 'private'");
+                    return 0;
+                }
+                if (!saw_private) {
+                    while (*p == ' ' || *p == '\t') p++;
+                    const char *ns = p;
+                    while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') p++;
+                    if (p > ns) {
+                        fputs("\n#print axioms ", cf);
+                        for (int d = 0; d < scope_depth; ++d)
+                            if (scope_stack[d].is_ns) fprintf(cf, "%s.", scope_stack[d].name);
+                        fwrite(ns, 1, (size_t)(p - ns), cf);
+                        fputc('\n', cf);
+                        printed++;
+                    }
                 }
             }
         }
-        p = line_start;
-        while (*p && *p != '\n') p++;
+        p = (*stmt_end) ? stmt_end + 1 : stmt_end;
     }
+    if (printed_out) *printed_out = printed;
+    return 1;
 }
 
 static char *lm_run_lean_argv(char *const argv[], int *rc_out) {
@@ -4189,6 +4327,10 @@ static int lm_audit_axiom_lines(const char *outbuf, char *bad_axiom, size_t bad_
                     bad_axiom[l] = '\0';
                     return 0;
                 }
+            } else if (q < rb) {
+                /* Non-ASCII or guillemet character in axiom name: fail closed without looping. */
+                snprintf(bad_axiom, bad_cap, "<non-ascii/malformed axiom name>");
+                return 0;
             }
         }
         p = rb + 1;
@@ -4302,7 +4444,14 @@ int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
     static const char *const BANNED[] = {
         "sorry", "admit", "axiom", "unsafe", "partial",
         "implemented_by", "extern", "native_decide", "bv_decide",
-        "elab", "macro", "initialize", "set_option", "run_meta", "run_cmd"
+        "elab", "macro", "initialize", "builtin_initialize", "set_option",
+        "run_meta", "run_cmd", "run_elab", "macro_rules", "elab_rules",
+        "syntax", "notation", "infix", "infixl", "infixr", "prefix", "postfix",
+        "declare_syntax_cat", "attribute", "local", "opaque", "noncomputable",
+        "csimp", "#eval", "#reduce", "ofReduceBool", "ofReduceNat",
+        "trustCompiler", "register_env_extension", "suppress_compilation",
+        "Lean.Elab", "Lean.Meta", "Lean.Core", "Lean.Parser",
+        "IO.FS", "IO.Process", "System.FilePath", "Lake"
     };
     for (size_t bi = 0; bi < sizeof(BANNED) / sizeof(*BANNED); ++bi) {
         if (lm_has_word(stripped, BANNED[bi])) {
@@ -4338,7 +4487,25 @@ int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
     if (goal) fprintf(cf, "open Whisky.Model in\ndef Whisky.fallbackGoal : Prop :=\n  %s\n\n", goal->prop);
     fwrite(pbuf, 1, psz, cf);
     fputc('\n', cf);
-    lm_append_axiom_prints(cf, stripped);
+    int printed_axioms = 0;
+    char ap_err[256] = "";
+    if (!lm_append_axiom_prints(cf, stripped, goal == NULL, &printed_axioms, ap_err, sizeof(ap_err))) {
+        fclose(cf);
+        unlink(comb_path);
+        rmdir(tdir);
+        free(stripped); free(mbuf); free(pbuf);
+        snprintf(err_buf, err_cap, "%s", ap_err[0] ? ap_err : "lean-model-verify: axiom audit preparation failed");
+        return 0;
+    }
+    if (!goal && printed_axioms == 0) {
+        fclose(cf);
+        unlink(comb_path);
+        rmdir(tdir);
+        free(stripped); free(mbuf); free(pbuf);
+        snprintf(err_buf, err_cap,
+                 "lean-model-verify: proof file must declare at least one non-private theorem or lemma for axiom auditing");
+        return 0;
+    }
     if (goal) {
         /* Elaborate the goal before loading any user definitions. Lean
          * must type-check the actual theorem at that fixed proposition. */
@@ -4366,10 +4533,13 @@ int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
     }
     char bad_ax[128] = "";
     int ax_ok = lm_audit_axiom_lines(outbuf, bad_ax, sizeof(bad_ax));
-    if (!WIFEXITED(rc) || WEXITSTATUS(rc) != 0 || !ax_ok ||
-        (goal && !strstr(outbuf, "'Whisky.checkedFallback'")) ||
+    int fb_ok = !goal ||
+                (strstr(outbuf, "'Whisky.checkedFallback' does not depend on any axioms") != NULL ||
+                 strstr(outbuf, "'Whisky.checkedFallback' depends on axioms: [") != NULL);
+    if (!WIFEXITED(rc) || WEXITSTATUS(rc) != 0 || !ax_ok || !fb_ok ||
         strstr(outbuf, "sorryAx") || strstr(outbuf, "ofReduceBool") ||
-        strstr(outbuf, "trustCompiler") || strstr(outbuf, "warning:")) {
+        strstr(outbuf, "ofReduceNat") || strstr(outbuf, "trustCompiler") ||
+        strstr(outbuf, "warning:")) {
         if (!ax_ok && WIFEXITED(rc) && WEXITSTATUS(rc) == 0)
             snprintf(err_buf, err_cap, "lean-model-verify FAILED: disallowed axiom '%s'", bad_ax);
         else

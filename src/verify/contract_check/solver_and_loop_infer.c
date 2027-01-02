@@ -6,12 +6,16 @@ static int smt_has_bv_int_op(const char *s) {
 }
 
 static int ob_needs_all_logic(const char *decls_and_defs, const Obligation *obs, uint32_t ob_count) {
-    if (strstr(decls_and_defs, " Int") || smt_has_bv_int_op(decls_and_defs)) return 1;
+    if (strstr(decls_and_defs, " Int") || smt_has_bv_int_op(decls_and_defs) ||
+        strstr(decls_and_defs, "(forall ") || strstr(decls_and_defs, "(exists "))
+        return 1;
     for (uint32_t i = 0; i < ob_count; ++i) {
         if ((obs[i].cond && (strstr(obs[i].cond, "(+ ") || strstr(obs[i].cond, "(- ") ||
-                             strstr(obs[i].cond, "(* ") || smt_has_bv_int_op(obs[i].cond))) ||
+                             strstr(obs[i].cond, "(* ") || smt_has_bv_int_op(obs[i].cond) ||
+                             strstr(obs[i].cond, "(forall ") || strstr(obs[i].cond, "(exists "))) ||
             (obs[i].pc && (strstr(obs[i].pc, "(+ ") || strstr(obs[i].pc, "(- ") ||
-                           strstr(obs[i].pc, "(* ") || smt_has_bv_int_op(obs[i].pc))))
+                           strstr(obs[i].pc, "(* ") || smt_has_bv_int_op(obs[i].pc) ||
+                           strstr(obs[i].pc, "(forall ") || strstr(obs[i].pc, "(exists "))))
             return 1;
     }
     return 0;
@@ -621,6 +625,10 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                         tmp_delta = k;
                         tmp_is_range = is_range_delta;
                         if (in->dst_local == acc) { w_in_blk[b]++; tmp_res = MIR_NO_LOCAL; }
+                        else if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                            cvalid[in->dst_local] = 0;
+                            rvalid[in->dst_local] = 0;
+                        }
                         continue;
                     }
                     /* Bounded nonnegative range delta: `acc + y` where `0 <= y <= rhi[y]`. */
@@ -645,6 +653,10 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                             tmp_delta = dhi;
                             tmp_is_range = 1;
                             if (in->dst_local == acc) { w_in_blk[b]++; tmp_res = MIR_NO_LOCAL; }
+                            else if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) {
+                                cvalid[in->dst_local] = 0;
+                                rvalid[in->dst_local] = 0;
+                            }
                             continue;
                         }
                     }
@@ -662,6 +674,10 @@ uint32_t infer_canon_loop_accs(Arena *arena, const MirFunc *fn, const NaturalLoo
                 }
                 if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc && in->op != MIR_OP_CONST_INT)
                     cvalid[in->dst_local] = 0;
+                if (in->has_dst_path && in->dst_path.proj_count == 0 && in->dst_path.root_local < lc) {
+                    cvalid[in->dst_path.root_local] = 0;
+                    rvalid[in->dst_path.root_local] = 0;
+                }
             }
             if (bb_rvalid && bb_rinit) {
                 const MirTerm *bt = &blk->term;
@@ -984,8 +1000,20 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
             if (!hdr_state[ac->acc_local].valid) continue;
             const char *a0 = bv_ext_w(arena, entry_state[ac->acc_local].sym, ac->acc_sort, ext_w);
             const char *ab = bv_ext_w(arena, hdr_state[ac->acc_local].sym, ac->acc_sort, ext_w);
-            __int128 mn_d = (__int128)ac->min_w * ac->delta_k;
-            __int128 mx_d = (__int128)ac->max_w * ac->delta_k;
+            __int128 d_lo = ac->is_range_delta ? ac->delta_lo : ac->delta_k;
+            __int128 d_hi = ac->is_range_delta ? ac->delta_hi : ac->delta_k;
+            if (d_lo > d_hi) { __int128 t = d_lo; d_lo = d_hi; d_hi = t; }
+            __int128 p1 = (__int128)ac->min_w * d_lo;
+            __int128 p2 = (__int128)ac->min_w * d_hi;
+            __int128 p3 = (__int128)ac->max_w * d_lo;
+            __int128 p4 = (__int128)ac->max_w * d_hi;
+            __int128 mn_d = p1, mx_d = p1;
+            if (p2 < mn_d) mn_d = p2;
+            if (p3 < mn_d) mn_d = p3;
+            if (p4 < mn_d) mn_d = p4;
+            if (p2 > mx_d) mx_d = p2;
+            if (p3 > mx_d) mx_d = p3;
+            if (p4 > mx_d) mx_d = p4;
             const char *max_lit = fmt_arena(arena, "(_ bv%s %u)",
                                             fmt_u128_dec_a(arena, sort_max_u128(ac->acc_sort)), ext_w);
             const char *min_lit = sort_min_lit_w(arena, ac->acc_sort, ext_w);
@@ -998,9 +1026,7 @@ const char *build_canon_loop_hdr_hint(Arena *arena, const MirFunc *fn,
             const char *b_mx = fmt_arena(arena, "(bvadd %s %s)", a0, bv_w_scale(arena, idx_expr, mx_d, ext_w));
             const char *b_pred = ac->is_exact
                 ? fmt_arena(arena, "(= %s %s)", ab, b_mx)
-                : (mx_d > 0
-                       ? fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mn, ab, b_mx)
-                       : fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mx, ab, b_mn));
+                : fmt_arena(arena, "(and (bvsge %s %s) (bvsle %s %s))", ab, b_mn, ab, b_mx);
             const char *guard = strcmp(no_wrap_iv, "true") == 0
                 ? range_ob
                 : fmt_arena(arena, "(and %s %s)", no_wrap_iv, range_ob);

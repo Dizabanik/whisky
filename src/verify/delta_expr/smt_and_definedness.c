@@ -1,5 +1,9 @@
 #include "delta_expr_internal.h"
 
+static const char *dx_emit_range_pred(Arena *arena, const DxNode *lo, const DxNode *hi,
+                                      int incl, const char *idx_smt, DxSort idx_sort,
+                                      const char *var_prefix, const DxSubst *substs, uint32_t subst_count);
+
 uint32_t dx_lit_min_bits(uint64_t v) {
     uint32_t w = 1;
     while (w < 64u && (v >> w) != 0ULL) w++;
@@ -220,15 +224,16 @@ static int dx_is_bv_atom(const DxNode *n) {
 static void dx_emit_smt_math_mul_as(FILE *f, const DxNode *a, const DxNode *b,
                                     DxSort target, const char *var_prefix,
                                     const DxSubst *substs, uint32_t subst_count) {
-    if (a->kind == DX_INT && a->uval == 1ULL) {
+    if (a->kind == DX_INT && !a->has_uval_hi && a->uval == 1ULL) {
         dx_emit_smt_math_as(f, b, target, var_prefix, substs, subst_count);
         return;
     }
-    if (b->kind == DX_INT && b->uval == 1ULL) {
+    if (b->kind == DX_INT && !b->has_uval_hi && b->uval == 1ULL) {
         dx_emit_smt_math_as(f, a, target, var_prefix, substs, subst_count);
         return;
     }
-    if ((a->kind == DX_INT && a->uval == 0ULL) || (b->kind == DX_INT && b->uval == 0ULL)) {
+    if ((a->kind == DX_INT && !a->has_uval_hi && a->uval == 0ULL) ||
+        (b->kind == DX_INT && !b->has_uval_hi && b->uval == 0ULL)) {
         fprintf(f, "(_ bv0 %u)", target.width);
         return;
     }
@@ -491,6 +496,27 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
             fputc(')', f);
             break;
         }
+        if ((n->op == DOP_EQ || n->op == DOP_NE) &&
+            n->lhs->sort.kind == DX_SORT_SEQ && n->rhs->sort.kind == DX_SORT_SEQ) {
+            static _Atomic uint32_t sq_binder_seq = 0;
+            uint32_t id = sq_binder_seq++;
+            char bname[32];
+            snprintf(bname, sizeof(bname), "_sqi%u", id);
+            if (n->op == DOP_NE) fputs("(not ", f);
+            fputs("(and (= ", f);
+            dx_emit_seq_len(f, n->lhs, var_prefix, substs, subst_count);
+            fputc(' ', f);
+            dx_emit_seq_len(f, n->rhs, var_prefix, substs, subst_count);
+            fprintf(f, ") (forall ((%s (_ BitVec 64))) (=> (bvult %s ", bname, bname);
+            dx_emit_seq_len(f, n->lhs, var_prefix, substs, subst_count);
+            fputs(") (= ", f);
+            dx_emit_seq_elem(f, n->lhs, bname, var_prefix, substs, subst_count);
+            fputc(' ', f);
+            dx_emit_seq_elem(f, n->rhs, bname, var_prefix, substs, subst_count);
+            fputs("))))", f);
+            if (n->op == DOP_NE) fputc(')', f);
+            break;
+        }
         int is_bitwise = (n->op == DOP_BOR || n->op == DOP_BXOR || n->op == DOP_BAND ||
                           n->op == DOP_SHL || n->op == DOP_SHR);
         int wrap_ctx = in_bv_wrap || n->is_wrap || is_bitwise;
@@ -606,13 +632,39 @@ void dx_emit_smt_ex(FILE *f, const DxNode *n, const char *var_prefix,
         break;
     }
     case DX_FORALL:
-    case DX_EXISTS:
+    case DX_EXISTS: {
+        /* Emit exact bounded quantifier in SMT-LIB2 instead of `false` (sound in both
+         * dx_collect_definedness path guards and callee contracts). */
+        static _Atomic uint32_t q_binder_seq = 0;
+        uint32_t qid = q_binder_seq++;
+        char qname[32];
+        snprintf(qname, sizeof(qname), "_qb%u", qid);
+        DxSort is = (n->cond && n->cond->sort.kind == DX_SORT_INT)
+                        ? (DxSort){ .kind = DX_SORT_INT }
+                        : (DxSort){ .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
+        Arena qa;
+        arena_init(&qa, 4096);
+        const char *rng = dx_emit_range_pred(&qa, n->cond, n->lhs, n->uval != 0, qname, is,
+                                             var_prefix, substs, subst_count);
+        DxNode qb_nd = { .kind = DX_VAR, .name = qname, .is_raw_smt = 1, .sort = is };
+        DxSubst *ns = arena_alloc(&qa, sizeof(*ns) * (subst_count + 1u));
+        ns[0] = (DxSubst){ .name = n->name, .expr = &qb_nd };
+        if (subst_count) memcpy(ns + 1, substs, sizeof(*ns) * subst_count);
+        fprintf(f, "(%s ((%s ", n->kind == DX_FORALL ? "forall" : "exists", qname);
+        dx_emit_sort(f, is);
+        fprintf(f, ")) (%s %s ", n->kind == DX_FORALL ? "=>" : "and", rng);
+        dx_emit_smt_ex(f, n->rhs, var_prefix, ns, subst_count + 1u, 0);
+        fputs("))", f);
+        arena_free(&qa);
+        break;
+    }
     case DX_SEQ_EMPTY:
     case DX_SEQ_CONTENTS:
     case DX_SEQ_SLICE:
     case DX_SEQ_CONCAT:
     case DX_SEQ_PUSH:
-        fputs("false", f);
+        /* Fail closed: never emit `false` (which makes downstream implications vacuous). */
+        fputs("__wky_unsupported_quant_or_seq__", f);
         break;
     case DX_SEQ_LEN:
         if (n->sort.kind == DX_SORT_INT) {

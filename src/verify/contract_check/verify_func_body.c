@@ -461,12 +461,13 @@ static const char *materialize_slice_arr(Arena *arena, FILE *df, uint32_t *sym_s
     if (sa->is_smt_arr)
         return astate[sa->elem_off].valid ? astate[sa->elem_off].sym : NULL;
     if (!contract_arr_all_valid(astate, sa) || sa->len == 0) return NULL;
+    const char *zarr = emit_smt_arr_zero_sym(arena, df, sym_seq, sa->elem_sort);
     char *name = fmt_arena(arena, "_sma%u", (*sym_seq)++);
     fprintf(df, "(define-fun %s () ", name);
     emit_smt_arr_sort(df, sa->elem_sort);
     fputc(' ', df);
     for (uint64_t k = sa->len; k > 0; --k) fputs("(store ", df);
-    emit_smt_arr_zero(df, sa->elem_sort);
+    fputs(zarr, df);
     for (uint64_t k = 0; k < sa->len; ++k)
         fprintf(df, " (_ bv%llu 64) %s)", (unsigned long long)k, astate[sa->elem_off + k].sym);
     fputs(")\n", df);
@@ -2735,12 +2736,7 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                         if (sarrs[si].local_id != in->dst_local) continue;
                         if (sarrs[si].is_smt_arr) {
                             if (sarrs[si].elem_sort.kind == DX_SORT_BV || sarrs[si].elem_sort.kind == DX_SORT_BOOL) {
-                                char *az = fmt_arena(arena, "_az%u", sym_seq++);
-                                fprintf(df, "(define-fun %s () ", az);
-                                emit_smt_arr_sort(df, sarrs[si].elem_sort);
-                                fputc(' ', df);
-                                emit_smt_arr_zero(df, sarrs[si].elem_sort);
-                                fputs(")\n", df);
+                                const char *az = emit_smt_arr_zero_sym(arena, df, &sym_seq, sarrs[si].elem_sort);
                                 astate[sarrs[si].elem_off] = (SymVal){
                                     .sym = az, .sort = sarrs[si].elem_sort, .valid = 1, .is_smt_arr = 1
                                 };
@@ -7213,8 +7209,16 @@ WkyContractStatus verify_func_body(Arena *arena, MirModule *mod,
                                 }
                                 if (!d_is_iv && d_rk == 0 && !d_off) { body_ok = 0; break; }
                                 int dup = 0;
-                                for (uint32_t k = 0; k < pw_cnt; ++k)
-                                    if (pws[k].dst_sa == dsa && pws[k].branch_id == scan_branch[sb_i]) dup = 1;
+                                for (uint32_t k = 0; k < pw_cnt; ++k) {
+                                    if (pws[k].dst_sa != dsa) continue;
+                                    int excl_pair =
+                                        ((pws[k].branch_id == 1 && scan_branch[sb_i] == 2) ||
+                                         (pws[k].branch_id == 2 && scan_branch[sb_i] == 1)) &&
+                                        pws[k].cond_op == scan_op[sb_i] &&
+                                        pws[k].cond_rhs == scan_rhs[sb_i] &&
+                                        pws[k].cond_neg != scan_neg[sb_i];
+                                    if (!excl_pair) { dup = 1; break; }
+                                }
                                 if (dup) { body_ok = 0; break; }
                                 uint32_t sl = in->src_path.root_local;
                                 uint32_t sroot = (uint32_t)alias_l[sl];

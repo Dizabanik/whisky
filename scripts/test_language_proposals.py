@@ -114,8 +114,12 @@ impl word : record { }
         reject("escape", """
 fn option<ref<[1]u8>> escape() { [1]u8 local = {1}; return prefix(local[..]); }
 """, b"returned view borrows from local")
-        reject("unproved_release", "pub fn<u64 N> u64 size() { return N; }",
-               b"release requires proof for all instances", "--release")
+        unproved_path = work / "unproved_release.wky"
+        unproved_path.write_text("pub fn<u64 N> u64 size() { return N; }")
+        rel_check = invoke([str(still), "--check", "--release", str(unproved_path)], work)
+        assert rel_check.returncode == 2 and b"--check cannot be combined with --release" in rel_check.stderr, rel_check
+        rel_build = invoke([str(still), "--release", "-o", str(work / "unproved_release"), str(unproved_path)], work)
+        assert rel_build.returncode == 1 and b"release requires proof for all instances" in rel_build.stderr, rel_build
 
         proof_source = """
 const u64 N = 99;

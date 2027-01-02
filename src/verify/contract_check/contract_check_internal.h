@@ -340,7 +340,7 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
 int contract_arr_all_valid(const SymVal *astate, const ScalarArr *sa);
 int contract_scalar_arr_info(const MirType *t, uint64_t *len_out, DxSort *elem_sort_out);
 void emit_smt_arr_sort(FILE *f, DxSort elem_sort);
-void emit_smt_arr_zero(FILE *f, DxSort elem_sort);
+const char *emit_smt_arr_zero_sym(Arena *arena, FILE *f, uint32_t *sym_seq, DxSort elem_sort);
 void push_arr_state_subst(Arena *arena, SubstVec *sv, const char *name,
                           const SymVal *astate, const ScalarArr *sa);
 void push_arr_entry_subst(Arena *arena, SubstVec *sv, const char *name,

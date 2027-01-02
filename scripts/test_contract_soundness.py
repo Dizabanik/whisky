@@ -1357,7 +1357,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 41u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 42u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):
@@ -2939,6 +2939,165 @@ proof fn void bad_fib_pos(math_int n)
     print("  [ok] waves 16-19 verification expansion (sort count, >16-arg spec fn, strong/halving/mutual/lex @induction, VIR globals/slices/vec/non-scalar result)")
 
 
+def test_phase0_soundness_and_gates(td: Path):
+    # L1: LoopPfxWrite non-exclusive header + conditional overwrite must fail closed.
+    r = run_still(td, "p0_l1_div0.wky", """
+@no_abort
+pub fn i32 bad_diamond(mut [8]i32 a, i32 x) ensures result == 1 {
+    for (i in 0..8) {
+        a[i] = 1;
+        if (i < 5) { a[i] = 2; }
+    }
+    return 1 / x;
+}
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    r = run_still(td, "p0_l1_slice.wky", """
+@no_abort
+pub fn i32 bad_diamond(mut []i32 a) requires a.len >= 8 ensures result == 999 {
+    for (i in 0..8) {
+        a[i] = 1;
+        if (i < 5) { a[i] = 2; }
+    }
+    return 0;
+}
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # L2: infer_canon_loop_accs must clear cvalid/rvalid on STORE overwrite.
+    r = run_still(td, "p0_l2_cvalid.wky", """
+@no_abort
+pub fn u64 bad_cvalid2(u64 n) requires n == 5 ensures result <= 25 {
+    u64 acc = 0;
+    for (i in 0..n) @invariant(acc >= 0) {
+        u64 tmp = 5;
+        tmp = acc + 1;
+        acc = acc + tmp;
+    }
+    return acc;
+}
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # L3: @induction must reject exact `n == cval` base (cval > 0) that skips 0..cval-1.
+    r = run_still(td, "p0_l3_base5.wky", """
+spec fn math_int f5(math_int n) = if (n == 5) { 0 } else { f5(n - 1) + 1 };
+@induction(n)
+proof fn void bad_f5(math_int n) requires n >= 0 && n <= 5 ensures f5(n) == 0 {}
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0 and "exact equality" in r.stderr, (r.stdout, r.stderr)
+
+    # CC-C6: mutual spec fn must check callee match_pidx, not caller match_pidx.
+    r = run_still(td, "p0_cc_c6_mutual.wky", """
+spec fn math_int mf(math_int m, math_int n) = if (m <= 0) { 0 } else { 1 - mg(m - 1, n + 1) };
+spec fn math_int mg(math_int a, math_int b) = if (b <= 0) { 0 } else { mf(a + 1, b - 1) };
+@induction(k)
+proof fn void bad_mut(math_int k) requires k >= 0 ensures mf(1, 1) == 999 {}
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # L4: partial struct and array initialization must not promote to ST_LIVE.
+    r = run_still(td, "p0_l4_out.wky", """
+struct Pair { i32 a; i32 b; }
+pub fn void bad_out(out Pair p) { p.a = 1; p.a = 2; return; }
+""", ["--check"])
+    assert r.returncode != 0 and "not definitely initialized" in r.stderr, (r.stdout, r.stderr)
+
+    r = run_still(td, "p0_l4_uninit.wky", """
+struct Pair { i32 a; i32 b; }
+pub fn i32 bad_uninit() { Pair p; p.a = 1; return p.b; }
+""", ["--check"])
+    assert r.returncode != 0 and "uninitialized" in r.stderr, (r.stdout, r.stderr)
+
+    r = run_still(td, "p0_l4_arr_partial.wky", """
+pub fn i32 bad_arr() { [2]i32 arr; arr[0] = 42; auto (v0, v1) = arr; return v0 + v1; }
+""", ["--check"])
+    assert r.returncode != 0 and "partially initialized" in r.stderr, (r.stdout, r.stderr)
+
+    r = run_still(td, "p0_l4_ok.wky", """
+struct Pair { i32 a; i32 b; }
+pub fn i32 ok_init(out Pair p) { p.a = 1; p.b = 2; Pair q; q.a = 3; q.b = 4; return q.a + q.b; }
+""", ["--check"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # DX-C10: 128-bit literal 2^64 must not fold as 0 or 1 in math mul.
+    r = run_still(td, "p0_dx_c10_mul.wky", """
+@no_abort
+pub fn i32 bad_mul64(u64 x, u64 y) requires x == 1 && y == 0
+    ensures (math_int)(x + y) * 18446744073709551616 == 0
+{ return 0; }
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # L5: Lean model verifier must handle `'"'`, reject private/zero theorems and macro_rules.
+    if shutil.which("lean"):
+        lm_src = "@no_abort\npub fn i32 id(i32 x) { return x; }\n"
+        for tag, pf in [
+            ("quote_axiom", 'def q : Char := \'"\'\naxiom cheat : False\nprivate theorem p : False := cheat\ndef q2 : Char := \'"\'\n'),
+            ("quote_set_opt", 'def q : Char := \'"\'\nset_option warningAsError false\ndef q2 : Char := \'"\'\ntheorem ok : True := by trivial\n'),
+            ("macro_rules", 'syntax "at_true" : term\nmacro_rules | `(at_true) => `(True)\ntheorem t : at_true := by trivial\n'),
+            ("zero_thm", 'def x : Nat := 1\n'),
+        ]:
+            pp = td / f"p0_l5_{tag}.proof.lean"
+            mp = td / f"p0_l5_{tag}.lean"
+            pp.write_text(pf)
+            r = run_still(td, f"p0_l5_{tag}.wky", lm_src,
+                          ["--emit-lean-model", str(mp), "--verify-lean-model", str(pp), "--no-lean-cache", "--check"])
+            assert r.returncode != 0, (tag, r.stdout, r.stderr)
+        pp_ok = td / "p0_l5_ok.proof.lean"
+        mp_ok = td / "p0_l5_ok.lean"
+        pp_ok.write_text("open Whisky.Model\ntheorem id_ok : True := by trivial\n")
+        r = run_still(td, "p0_l5_ok.wky", lm_src,
+                      ["--emit-lean-model", str(mp_ok), "--verify-lean-model", str(pp_ok), "--no-lean-cache", "--check"])
+        assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # L6 + L7 + B1: release/CLI guardrails and fixed-array zero-init under CPC/Ethos.
+    repo_root = Path(__file__).resolve().parent.parent
+    env_cpc = dict(os.environ)
+    extra_bins = [
+        str(repo_root / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"),
+        str(repo_root / "third_party" / "cvc5-bin" / "cvc5-Linux-x86_64-static" / "bin"),
+        str(repo_root / "third_party" / "ethos-bin"),
+    ]
+    env_cpc["PATH"] = os.pathsep.join([p for p in extra_bins if Path(p).is_dir()] + [env_cpc.get("PATH", "")])
+    cpc_sig = repo_root / "third_party" / "cvc5" / "proofs" / "eo" / "cpc" / "Cpc.eo"
+    if cpc_sig.is_file():
+        env_cpc["WKY_ETHOS_CPC_SIG"] = str(cpc_sig)
+
+    p0_main = td / "p0_main.wky"
+    p0_main.write_text("@no_abort\npub fn i32 main() { return 0; }\n")
+    r_rc = subprocess.run([STILL, "--release", "--check", "--emit-release-manifest", str(td / "m.json"), str(p0_main)],
+                          env=env_cpc, capture_output=True, text=True)
+    assert r_rc.returncode == 2, (r_rc.returncode, r_rc.stdout, r_rc.stderr)
+
+    wky_bin = Path(STILL).resolve().parent / "wky"
+    if wky_bin.is_file():
+        draft_src = td / "p0_draft.wky"
+        draft_src.write_text("@draft\npub fn i32 main() { return 0; }\n")
+        r_d = subprocess.run([str(wky_bin), "build", str(draft_src), "-o", str(td / "d_out"), "--", "--draft", "--bounds-check=never"],
+                             env=env_cpc, capture_output=True, text=True)
+        assert r_d.returncode == 2, (r_d.returncode, r_d.stdout, r_d.stderr)
+
+        exp_src = td / "p0_exp.wky"
+        exp_src.write_text('@experiment(expires = "2020-01-01")\npub fn i32 main() { return 0; }\n')
+        r_e = subprocess.run([str(wky_bin), "release", str(exp_src), "-o", str(td / "e_out"), "--", "--today", "1970-01-01"],
+                             env=env_cpc, capture_output=True, text=True)
+        assert r_e.returncode == 2, (r_e.returncode, r_e.stdout, r_e.stderr)
+
+        r_s = subprocess.run([str(wky_bin), "build", "--strict", "--no-asm-gate", str(p0_main), "-o", str(td / "s_out")],
+                             env=env_cpc, capture_output=True, text=True)
+        assert r_s.returncode == 2, (r_s.returncode, r_s.stdout, r_s.stderr)
+
+    if shutil.which("cvc5", path=env_cpc["PATH"]) and shutil.which("ethos", path=env_cpc["PATH"]) and cpc_sig.is_file():
+        b1_src = td / "p0_b1.wky"
+        b1_src.write_text("@max_stack(16384)\n@no_abort\npub fn i32 main() {\n    [1024]u64 big = {0};\n    return (i32)big[0];\n}\n")
+        r_b1 = subprocess.run([STILL, "--release", "-o", str(td / "b1_out"), str(b1_src)],
+                              env=env_cpc, capture_output=True, text=True)
+        assert r_b1.returncode == 0, (r_b1.returncode, r_b1.stdout, r_b1.stderr)
+    print("  [ok] Phase 0 soundness & gate regressions (L1-L7, B1, CC-C6, DX-C10)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -2965,6 +3124,7 @@ def main():
         test_wave9_10_11_verification_gaps(td)
         test_wave12_15_verification_gaps(td)
         test_wave16_19_verification_expansion(td)
+        test_phase0_soundness_and_gates(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

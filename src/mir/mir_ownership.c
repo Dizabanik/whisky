@@ -15,6 +15,10 @@ typedef struct {
     MirPath *moved_paths;
     uint32_t moved_count;
     uint32_t moved_cap;
+    MirPath *init_paths;
+    uint32_t init_count;
+    uint32_t init_cap;
+    int init_tracking;
     uint32_t moved_line;
     uint32_t moved_col;
 } OwnSlot;
@@ -23,6 +27,9 @@ typedef struct {
     OwnSlot *slots;
     uint32_t local_count;
     MirFact *facts;
+    Arena *arena;
+    const MirModule *mod;
+    const MirFunc *fn;
 } OwnEnv;
 
 static void slot_add_moved(Arena *arena, OwnSlot *slot, const MirPath *p) {
@@ -49,15 +56,104 @@ static void slot_remove_covered(OwnSlot *slot, const MirPath *reinit) {
     slot->moved_count = out;
 }
 
+static void slot_add_init(Arena *arena, OwnSlot *slot, const MirPath *p) {
+    /* Only track paths whose index projections are exact constants; a dynamic
+     * write like `arr[i] = x` never proves any specific element initialized. */
+    for (uint32_t pi = 0; pi < p->proj_count; ++pi) {
+        if (p->projs[pi].kind == MIR_PROJ_INDEX && p->projs[pi].index_expr.kind != MIR_SYM_CONST)
+            return;
+        if (p->projs[pi].kind == MIR_PROJ_RANGE)
+            return;
+    }
+    for (uint32_t i = 0; i < slot->init_count; ++i) {
+        if (mir_path_is_prefix(&slot->init_paths[i], p)) return;
+    }
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < slot->init_count; ++i) {
+        if (!mir_path_is_prefix(p, &slot->init_paths[i]))
+            slot->init_paths[out++] = slot->init_paths[i];
+    }
+    slot->init_count = out;
+    if (slot->init_count == slot->init_cap) {
+        uint32_t next = slot->init_cap ? slot->init_cap * 2 : 4;
+        MirPath *grown = arena_alloc(arena, sizeof(*grown) * next);
+        if (slot->init_count) memcpy(grown, slot->init_paths, sizeof(*grown) * slot->init_count);
+        slot->init_paths = grown;
+        slot->init_cap = next;
+    }
+    slot->init_paths[slot->init_count++] = mir_path_clone(arena, p);
+}
+
+static void slot_remove_init_covered(OwnSlot *slot, const MirPath *moved) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < slot->init_count; ++i) {
+        if (!mir_paths_may_overlap(moved, &slot->init_paths[i], NULL))
+            slot->init_paths[out++] = slot->init_paths[i];
+    }
+    slot->init_count = out;
+}
+
+static int path_covered_by_init(const OwnSlot *slot, const MirPath *p) {
+    for (uint32_t i = 0; i < slot->init_count; ++i) {
+        if (mir_path_is_prefix(&slot->init_paths[i], p)) return 1;
+    }
+    return 0;
+}
+
+static int type_fully_initialized(Arena *arena, const MirModule *m, const MirType *ty,
+                                  const MirPath *prefix, const OwnSlot *slot, int depth) {
+    if (path_covered_by_init(slot, prefix)) return 1;
+    if (!m || !ty || depth > 16) return 0;
+    if (ty->kind == MIR_TY_ARRAY) {
+        if (ty->array_len == 0 || ty->array_len > 64) return 0;
+        for (uint64_t k = 0; k < ty->array_len; ++k) {
+            MirPath child = mir_path_clone(arena, prefix);
+            MirProj *projs = arena_alloc(arena, sizeof(MirProj) * (child.proj_count + 1));
+            if (child.proj_count) memcpy(projs, child.projs, sizeof(MirProj) * child.proj_count);
+            memset(&projs[child.proj_count], 0, sizeof(MirProj));
+            projs[child.proj_count].kind = MIR_PROJ_INDEX;
+            projs[child.proj_count].index_expr.kind = MIR_SYM_CONST;
+            projs[child.proj_count].index_expr.value = (int64_t)k;
+            child.projs = projs;
+            child.proj_count++;
+            if (!type_fully_initialized(arena, m, ty->inner, &child, slot, depth + 1))
+                return 0;
+        }
+        return 1;
+    }
+    if (ty->kind != MIR_TY_STRUCT) return 0;
+    const MirStruct *st = mir_find_struct(m, ty->name);
+    if (!st || st->field_count == 0) return 0;
+    for (uint32_t fi = 0; fi < st->field_count; ++fi) {
+        MirPath child = mir_path_clone(arena, prefix);
+        MirProj *projs = arena_alloc(arena, sizeof(MirProj) * (child.proj_count + 1));
+        if (child.proj_count) memcpy(projs, child.projs, sizeof(MirProj) * child.proj_count);
+        memset(&projs[child.proj_count], 0, sizeof(MirProj));
+        projs[child.proj_count].kind = MIR_PROJ_FIELD;
+        projs[child.proj_count].field_index = fi;
+        child.projs = projs;
+        child.proj_count++;
+        if (!type_fully_initialized(arena, m, st->fields[fi].type, &child, slot, depth + 1))
+            return 0;
+    }
+    return 1;
+}
+
 static OwnEnv env_clone(Arena *arena, const OwnEnv *src) {
     OwnEnv dst;
     dst.local_count = src->local_count;
     dst.facts = src->facts;
+    dst.arena = arena;
+    dst.mod = src->mod;
+    dst.fn = src->fn;
     dst.slots = arena_alloc(arena, sizeof(*dst.slots) * (src->local_count ? src->local_count : 1));
     for (uint32_t i = 0; i < src->local_count; ++i) {
         dst.slots[i].state = src->slots[i].state;
         dst.slots[i].moved_count = src->slots[i].moved_count;
         dst.slots[i].moved_cap = src->slots[i].moved_count;
+        dst.slots[i].init_count = src->slots[i].init_count;
+        dst.slots[i].init_cap = src->slots[i].init_count;
+        dst.slots[i].init_tracking = src->slots[i].init_tracking;
         dst.slots[i].moved_line = src->slots[i].moved_line;
         dst.slots[i].moved_col = src->slots[i].moved_col;
         if (src->slots[i].moved_count) {
@@ -66,6 +162,13 @@ static OwnEnv env_clone(Arena *arena, const OwnEnv *src) {
                 dst.slots[i].moved_paths[j] = mir_path_clone(arena, &src->slots[i].moved_paths[j]);
         } else {
             dst.slots[i].moved_paths = NULL;
+        }
+        if (src->slots[i].init_count) {
+            dst.slots[i].init_paths = arena_alloc(arena, sizeof(MirPath) * src->slots[i].init_count);
+            for (uint32_t j = 0; j < src->slots[i].init_count; ++j)
+                dst.slots[i].init_paths[j] = mir_path_clone(arena, &src->slots[i].init_paths[j]);
+        } else {
+            dst.slots[i].init_paths = NULL;
         }
     }
     return dst;
@@ -122,7 +225,10 @@ static int env_merge(Arena *arena, OwnEnv *dst, const OwnEnv *inc) {
         const OwnSlot *s = &inc->slots[i];
         LocState prev = d->state;
         uint32_t prev_moved = d->moved_count;
-        if (d->state == s->state && s->moved_count == 0) {
+        uint32_t prev_init = d->init_count;
+        int prev_it = d->init_tracking;
+        if (d->state == s->state && s->moved_count == 0 &&
+            !d->init_tracking && !s->init_tracking) {
             if (!d->moved_line && s->moved_line) {
                 d->moved_line = s->moved_line;
                 d->moved_col = s->moved_col;
@@ -134,7 +240,33 @@ static int env_merge(Arena *arena, OwnEnv *dst, const OwnEnv *inc) {
             d->moved_col = s->moved_col;
         }
 
-        if (d->state == ST_UNINIT || s->state == ST_UNINIT) {
+        if (d->init_tracking || s->init_tracking) {
+            if (d->init_tracking && s->init_tracking) {
+                uint32_t out = 0;
+                for (uint32_t j = 0; j < d->init_count; ++j) {
+                    if (path_covered_by_init(s, &d->init_paths[j]))
+                        d->init_paths[out++] = d->init_paths[j];
+                }
+                d->init_count = out;
+                d->state = (d->init_count > 0) ? ST_PARTIAL : ST_UNINIT;
+                d->init_tracking = (d->init_count > 0);
+            } else if (d->init_tracking && s->state == ST_LIVE) {
+                /* Keep d's smaller initialized set. */
+                d->state = ST_PARTIAL;
+            } else if (s->init_tracking && d->state == ST_LIVE) {
+                d->state = ST_PARTIAL;
+                d->init_tracking = 1;
+                d->init_count = s->init_count;
+                d->init_cap = s->init_count;
+                d->init_paths = s->init_count ? arena_alloc(arena, sizeof(MirPath) * s->init_count) : NULL;
+                for (uint32_t j = 0; j < s->init_count; ++j)
+                    d->init_paths[j] = mir_path_clone(arena, &s->init_paths[j]);
+            } else {
+                d->init_tracking = 0;
+                d->init_count = 0;
+                d->state = (d->state == ST_UNINIT || s->state == ST_UNINIT) ? ST_UNINIT : ST_MAYBE_MOVED;
+            }
+        } else if (d->state == ST_UNINIT || s->state == ST_UNINIT) {
             if (d->state != s->state) {
                 d->state = (d->state == ST_LIVE || s->state == ST_LIVE ||
                             d->state == ST_PARTIAL || s->state == ST_PARTIAL)
@@ -153,7 +285,8 @@ static int env_merge(Arena *arena, OwnEnv *dst, const OwnEnv *inc) {
         for (uint32_t j = 0; j < s->moved_count; ++j) {
             slot_add_moved(arena, d, &s->moved_paths[j]);
         }
-        if (d->state != prev || d->moved_count != prev_moved) changed = 1;
+        if (d->state != prev || d->moved_count != prev_moved ||
+            d->init_count != prev_init || d->init_tracking != prev_it) changed = 1;
     }
     MirFact *inter = facts_intersect(arena, dst->facts, inc->facts);
     if (!facts_equal(dst->facts, inter)) {
@@ -171,6 +304,23 @@ static int path_is_live(const OwnEnv *env, const MirPath *p, const MirFact *fact
     if (s->state == ST_MOVED) { *reason = "owner has already been moved or freed"; return 0; }
     if (s->state == ST_MAYBE_MOVED) { *reason = "owner may have been moved or freed on another path"; return 0; }
     if (s->state == ST_PARTIAL) {
+        if (s->init_tracking) {
+            if (p->proj_count == 0) {
+                *reason = "binding is only partially initialized";
+                return 0;
+            }
+            if (!path_covered_by_init(s, p)) {
+                *reason = "field or element is uninitialized";
+                return 0;
+            }
+            for (uint32_t i = 0; i < s->moved_count; ++i) {
+                if (mir_paths_may_overlap(p, &s->moved_paths[i], facts)) {
+                    *reason = "field or element has been moved out";
+                    return 0;
+                }
+            }
+            return 1;
+        }
         if (p->proj_count == 0) {
             *reason = "cannot use whole struct while a field is moved out";
             return 0;
@@ -191,7 +341,10 @@ static void mark_moved_at(Arena *arena, OwnEnv *env, const MirPath *p, uint32_t 
     if (p->proj_count == 0) {
         s->state = ST_MOVED;
         s->moved_count = 0;
+        s->init_count = 0;
+        s->init_tracking = 0;
     } else {
+        if (s->init_tracking) slot_remove_init_covered(s, p);
         slot_add_moved(arena, s, p);
         if (s->state == ST_LIVE) s->state = ST_PARTIAL;
     }
@@ -202,11 +355,38 @@ static void mark_live(OwnEnv *env, const MirPath *p) {
     if (p->proj_count == 0) {
         s->state = ST_LIVE;
         s->moved_count = 0;
+        s->init_count = 0;
+        s->init_tracking = 0;
+    } else if (s->init_tracking) {
+        slot_remove_covered(s, p);
+        if (env->arena) slot_add_init(env->arena, s, p);
+        if (env->arena && env->mod && env->fn && p->root_local < env->fn->local_count) {
+            MirPath root = mir_path_local(p->root_local);
+            if (type_fully_initialized(env->arena, env->mod,
+                                       env->fn->locals[p->root_local].type, &root, s, 0) &&
+                s->moved_count == 0) {
+                s->state = ST_LIVE;
+                s->init_count = 0;
+                s->init_tracking = 0;
+            }
+        }
     } else if (s->state == ST_PARTIAL) {
         slot_remove_covered(s, p);
         if (s->moved_count == 0) s->state = ST_LIVE;
     } else if (s->state == ST_UNINIT) {
         s->state = ST_PARTIAL;
+        s->init_tracking = 1;
+        s->moved_count = 0;
+        if (env->arena) slot_add_init(env->arena, s, p);
+        if (env->arena && env->mod && env->fn && p->root_local < env->fn->local_count) {
+            MirPath root = mir_path_local(p->root_local);
+            if (type_fully_initialized(env->arena, env->mod,
+                                       env->fn->locals[p->root_local].type, &root, s, 0)) {
+                s->state = ST_LIVE;
+                s->init_count = 0;
+                s->init_tracking = 0;
+            }
+        }
     }
 }
 
@@ -907,6 +1087,9 @@ int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diag
     OwnEnv entry;
     entry.local_count = fn->local_count;
     entry.facts = NULL;
+    entry.arena = &work;
+    entry.mod = m;
+    entry.fn = fn;
     entry.slots = arena_alloc(&work, sizeof(*entry.slots) * (fn->local_count ? fn->local_count : 1));
     memset(entry.slots, 0, sizeof(*entry.slots) * (fn->local_count ? fn->local_count : 1));
     for (uint32_t i = 0; i < fn->local_count; ++i) {

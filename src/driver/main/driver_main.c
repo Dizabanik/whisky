@@ -576,6 +576,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "still: --bounds-check=never is forbidden with --release\n");
             return 2;
         }
+        if (check_only) {
+            fprintf(stderr, "still: --check cannot be combined with --release (release builds require emitted machine code for asm-gate)\n");
+            return 2;
+        }
+        if (today_override) {
+            fprintf(stderr, "still: --today is forbidden with --release\n");
+            return 2;
+        }
         strict_cert = 1;
         verify_all = 1;
         verify_contracts = 1;
@@ -583,6 +591,10 @@ int main(int argc, char **argv) {
         asm_gate = 1;
         check_concurrency = 1;
         vc_cache_enable = 0;
+    }
+    if (strict_cert && bounds_check_mode < 0) {
+        fprintf(stderr, "still: --bounds-check=never is forbidden with --strict-cert\n");
+        return 2;
     }
     if ((shared || archive) && (!link_exe || !out_name || (shared && archive) ||
         (archive && (link_input_count || link_flag_count)))) {
@@ -906,6 +918,8 @@ int main(int argc, char **argv) {
 	int auto_verify_contracts = (want_default_build && !draft_mode &&
 	                             !emit_mir_ir && !emit_mir_obj &&
 	                             mir_module_has_contract_annotations(mir));
+	if (strict_cert && (emit_mir_ir || emit_mir_obj))
+		auto_verify_contracts = 1;
 	if (verify_contracts || strict_cert || auto_verify_contracts || explain_contracts) {
 		WkyContractCacheOpts copts = {
 			.enable_cache = vc_cache_enable,
@@ -1099,7 +1113,7 @@ int main(int argc, char **argv) {
 			int hit = 0;
 			if (!wky_verify_lean_model_cached(&a, mir, mpath, verify_lean_model,
 			                                  lean_model_cache ? lean_model_cache : vc_cache_dir,
-			                                  use_lean_cache && vc_cache_enable,
+			                                  use_lean_cache && vc_cache_enable && !strict_cert && !release_mode,
 			                                  &hit, merr, sizeof(merr))) {
 				fprintf(stderr, "still: verify-lean-model FAILED: %s\n", merr);
 				if (tmp_model[0]) unlink(tmp_model);
