@@ -4,6 +4,7 @@
 #include "still/lean_export.h"
 #include "still/delta_expr.h"
 #include "support/sha256.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -327,6 +328,17 @@ static void emit_lean_val(FILE *f, const DxNode *n) {
                         n->lhs->sort.is_signed ? "signExtend" : "zeroExtend", n->sort.width);
             emit_lean_as_bv(f, n->lhs);
             fputs(lean_is_sint_type(n->sort) ? "))" : ")", f);
+        } else if (n->sort.kind == DX_SORT_INT && n->lhs && n->lhs->sort.kind == DX_SORT_BV) {
+            fprintf(f, "(%s (", n->lhs->sort.is_signed ? "BitVec.toInt" : "Int.ofNat ∘ BitVec.toNat");
+            emit_lean_as_bv(f, n->lhs);
+            fputs("))", f);
+        } else if (n->sort.kind == DX_SORT_BV && n->lhs && n->lhs->sort.kind == DX_SORT_INT) {
+            if (lean_is_sint_type(n->sort))
+                fprintf(f, "(Int%u.ofInt (", n->sort.width);
+            else
+                fprintf(f, "(BitVec.ofInt %u (", n->sort.width);
+            emit_lean_val(f, n->lhs);
+            fputs("))", f);
         } else {
             emit_lean_val(f, n->lhs);
         }
@@ -645,7 +657,14 @@ static void lean_emit_spec_defs(Arena *arena, FILE *mf, const MirModule *spec_mo
     for (const MirFunc *sf = spec_mod->funcs; sf; sf = sf->next) {
         if (!(sf->assurance.is_spec_fn || sf->assurance.is_math_fn)) continue;
         if (!sf->spec_body_expr || !sf->spec_body_expr[0]) continue;
-        if (strstr(sf->spec_body_expr, "match")) continue;
+        /* Skip `match` expressions using word boundaries (do not skip identifiers like `mismatch`). */
+        int has_match_kw = 0;
+        for (const char *mp = sf->spec_body_expr; (mp = strstr(mp, "match")) != NULL; mp += 5) {
+            int l_ok = (mp == sf->spec_body_expr) || !(isalnum((unsigned char)mp[-1]) || mp[-1] == '_');
+            int r_ok = !(isalnum((unsigned char)mp[5]) || mp[5] == '_');
+            if (l_ok && r_ok) { has_match_kw = 1; break; }
+        }
+        if (has_match_kw) continue;
         int ok_sig = lean_type_supported(spec_mod, sf->ret_type, 0);
         for (uint32_t i = 0; i < sf->param_count && ok_sig; ++i)
             if (!lean_type_supported(spec_mod, sf->params[i].type, 0)) ok_sig = 0;

@@ -716,7 +716,7 @@ static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t dep
     }
     case MIR_TY_STRUCT: {
         MirStruct *s = mir_find_struct(m, t->name);
-        if (!s) return 1;
+        if (!s) return 0;
         if (s->is_view || s->is_opaque) return 0;
         if (s->field_count == 2 && !strncmp(s->name, "wky_mutex$$", 11))
             return type_is_send_depth(m, s->fields[1].type, depth + 1);
@@ -725,6 +725,9 @@ static int type_is_send_depth(const MirModule *m, const MirType *t, uint32_t dep
         }
         return 1;
     }
+    case MIR_TY_TENSOR:
+    case MIR_TY_NN_MODULE:
+        return 0;
     default:
         return 1;
     }
@@ -785,12 +788,15 @@ static int type_is_shareable_depth(const MirModule *m, const MirType *t, uint32_
     case MIR_TY_SHARED:
     case MIR_TY_RAW_PTR:
     case MIR_TY_CALLBACK:
+    case MIR_TY_BOX_LAMBDA:
     case MIR_TY_VIEW_REF:
     case MIR_TY_VIEW_SLICE:
     case MIR_TY_STRIDE:
+    case MIR_TY_TENSOR:
+    case MIR_TY_NN_MODULE:
         return 0;
     case MIR_TY_ATOMIC:
-        return mir_type_is_atomic_value(t->inner);
+        return t->inner && t->inner->kind != MIR_TY_RAW_PTR && mir_type_is_atomic_value(t->inner);
     case MIR_TY_ATOMIC_SHARED:
     case MIR_TY_HEAP:
     case MIR_TY_OWNER:

@@ -143,8 +143,13 @@ int wky_release_policy_load(Arena *arena, const char *path,
         lineno++;
         char *nl = strchr(cur, '\n');
         if (nl) *nl = '\0';
-        char *hash = strchr(cur, '#');
-        if (hash) *hash = '\0';
+        {
+            int in_q = 0;
+            for (char *hp = cur; *hp; ++hp) {
+                if (*hp == '"' && (hp == cur || hp[-1] != '\\')) in_q = !in_q;
+                else if (*hp == '#' && !in_q) { *hp = '\0'; break; }
+            }
+        }
         char *line = rm_trim(cur);
         if (!*line || (line[0] == '[' && line[strlen(line) - 1] == ']')) {
             if (!nl) break;
@@ -407,6 +412,10 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
                          fn->name, wky_prop_status_str(ev->total));
                 rm_push_violation(arena, &violations, msg);
             }
+            if ((ft & WKY_TAINT_UNVERIFIED_FFI) && !(pol && pol->allow_trusted_extern)) {
+                snprintf(msg, sizeof(msg), "function '%s' carries unverified extern/FFI taint", fn->name);
+                rm_push_violation(arena, &violations, msg);
+            }
             if ((ft & WKY_TAINT_DRAFT) && !(pol && pol->allow_draft)) {
                 snprintf(msg, sizeof(msg), "function '%s' carries @draft taint", fn->name);
                 rm_push_violation(arena, &violations, msg);
@@ -424,11 +433,13 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
                 rm_push_violation(arena, &violations, msg);
             }
             if (pol && pol->has_max_stack_bytes &&
-                fn->assurance.max_stack_bytes > pol->max_stack_bytes) {
+                (fn->assurance.max_stack_bytes > pol->max_stack_bytes ||
+                 (opts->asm_gate_checked && opts->asm_worst_stack_bytes > pol->max_stack_bytes))) {
                 snprintf(msg, sizeof(msg),
-                         "function '%s' @max_stack(%llu) exceeds policy budget %llu",
+                         "function '%s' stack (declared=%llu, measured=%llu) exceeds policy budget %llu",
                          fn->name,
                          (unsigned long long)fn->assurance.max_stack_bytes,
+                         (unsigned long long)opts->asm_worst_stack_bytes,
                          (unsigned long long)pol->max_stack_bytes);
                 rm_push_violation(arena, &violations, msg);
             }
@@ -453,8 +464,12 @@ WkyReleaseStatus wky_release_enforce_and_emit(Arena *arena,
     mir_hash_module(mod, mir_sha);
     char art_sha[65] = "";
     uint64_t art_bytes = 0;
-    if (opts->artifact_path && opts->artifact_path[0])
-        (void)rm_sha256_file(opts->artifact_path, art_sha, &art_bytes);
+    if (opts->artifact_path && opts->artifact_path[0]) {
+        if (!rm_sha256_file(opts->artifact_path, art_sha, &art_bytes)) {
+            snprintf(err_buf, err_cap, "failed to hash release artifact '%s'", opts->artifact_path);
+            return WKY_REL_IO_ERROR;
+        }
+    }
 
     if (opts->manifest_out_path && opts->manifest_out_path[0]) {
         char *json = NULL;

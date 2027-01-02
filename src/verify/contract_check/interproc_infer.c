@@ -1179,6 +1179,11 @@ void interproc_count_all_callers(MirModule *mod, const ContractCallGraph *cg) {
             }
         }
     }
+    /* Implicit MIR_OP_DROP destructor invocations are unchecked caller sites. */
+    for (const MirStruct *s = mod->structs; s; s = s->next) {
+        if (s->destructor && s->destructor->inferred_summary)
+            s->destructor->inferred_summary->caller_count++;
+    }
 }
 
 void interproc_infer_and_verify(Arena *arena, MirModule *mod, const ContractCallGraph *cg,
@@ -1348,6 +1353,11 @@ void interproc_infer_and_verify(Arena *arena, MirModule *mod, const ContractCall
                     cf->inferred_summary->caller_count++;
             }
         }
+    }
+    /* Implicit MIR_OP_DROP destructor invocations are unchecked caller sites. */
+    for (const MirStruct *s = mod->structs; s; s = s->next) {
+        if (s->destructor && s->destructor->inferred_summary)
+            s->destructor->inferred_summary->caller_count++;
     }
 }
 

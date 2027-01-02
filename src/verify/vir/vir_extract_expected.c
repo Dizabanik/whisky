@@ -274,6 +274,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                         mv.res_err = vir_fmt(arena, "_ae%u", aseq++);
                         mv.err_w = ew; mv.err_sgn = esgn; mv.err_bool = eb;
                     } else mv.res_err = NULL;
+                    mv.ok_val = NULL;
+                    mv.err_val = NULL;
                     env[li] = mv;
                 } else if (f.is_slice) {
                     VirVal mv = f;
@@ -284,6 +286,8 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                     for (uint32_t e = 1; e < pcnt[bi]; ++e)
                         if (preds[bi][e].vals[li].slice_src_local != ssrc) { ssrc = MIR_NO_LOCAL; break; }
                     mv.slice_src_local = ssrc;
+                    mv.is_full_sub = 0;
+                    mv.sub_lo = NULL;
                     if (f.is_vec) mv.vec_cap = vir_fmt(arena, "_ae%u", aseq++);
                     env[li] = mv;
                 } else {
@@ -1267,7 +1271,15 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
             if (fn->ensures_ok_expr && fn->ensures_ok_expr[0]) {
                 int vr = (has_ret && env[t->ret_path.root_local].valid);
                 int is_res_r = (vr && env[t->ret_path.root_local].is_result);
-                if (is_res_r && !env[t->ret_path.root_local].res_ok) {
+                int provably_err = is_res_r && env[t->ret_path.root_local].sym &&
+                                   (!strcmp(env[t->ret_path.root_local].sym, "0") ||
+                                    !strcmp(env[t->ret_path.root_local].sym, "(_ bv0 64)"));
+                if (is_res_r && !env[t->ret_path.root_local].res_ok && !provably_err) {
+                    free(exp.items);
+                    snprintf(err_buf, err_cap, "vir-indep: merged non-scalar result<T, E> lacks ok payload");
+                    return 0;
+                }
+                if (provably_err && !env[t->ret_path.root_local].res_ok) {
                     /* Guaranteed err(...) return; skip @ensures_ok. */
                 } else {
                     const char *rsym = is_res_r ? env[t->ret_path.root_local].res_ok
@@ -1368,6 +1380,26 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                                    pc, entry_env, env,
                                    vir_fmt(arena, "(= %s %s)", env[lid].elems[k], entry_env[lid].elems[k]), assume);
                         }
+                    } else if (env[lid].is_slice) {
+                        add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count + pi * 8u, MIR_OP_NOP, MIR_BIN_ADD,
+                               env[lid].width, env[lid].is_signed, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                               vir_fmt(arena, "rollback=%s", fn->params[pi].name), pc, entry_env, env,
+                               vir_fmt(arena, "(= %s %s)", env[lid].sym, entry_env[lid].sym), assume);
+                        if (env[lid].slice_len && entry_env[lid].slice_len)
+                            add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count + pi * 8u + 1u, MIR_OP_NOP, MIR_BIN_ADD,
+                                   64, 0, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                                   vir_fmt(arena, "rollback=%s.len", fn->params[pi].name), pc, entry_env, env,
+                                   vir_fmt(arena, "(= %s %s)", env[lid].slice_len, entry_env[lid].slice_len), assume);
+                        if (env[lid].slice_base && entry_env[lid].slice_base)
+                            add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count + pi * 8u + 2u, MIR_OP_NOP, MIR_BIN_ADD,
+                                   64, 0, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                                   vir_fmt(arena, "rollback=%s.base", fn->params[pi].name), pc, entry_env, env,
+                                   vir_fmt(arena, "(= %s %s)", env[lid].slice_base, entry_env[lid].slice_base), assume);
+                        if (env[lid].is_vec && env[lid].vec_cap && entry_env[lid].vec_cap)
+                            add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count + pi * 8u + 3u, MIR_OP_NOP, MIR_BIN_ADD,
+                                   64, 0, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                                   vir_fmt(arena, "rollback=%s.cap", fn->params[pi].name), pc, entry_env, env,
+                                   vir_fmt(arena, "(= %s %s)", env[lid].vec_cap, entry_env[lid].vec_cap), assume);
                     } else {
                         add_ob(arena, &exp, fn, mir_sha, bi, blk->inst_count + pi, MIR_OP_NOP, MIR_BIN_ADD,
                                env[lid].width, env[lid].is_signed, t->line, t->col, VIR_OB_FAULT_ENSURES,

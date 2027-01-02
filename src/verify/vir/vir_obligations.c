@@ -21,6 +21,7 @@ static void vir_bind_val_subs(Arena *arena, const char *name, const VirVal *v,
     }
     if (v->is_struct && v->st) {
         for (uint32_t fi = 0; fi < v->st->field_count; ++fi) {
+            if (!v->elems[fi]) continue;
             DxSort fs;
             if (!dx_sort_from_mir_type(v->st->fields[fi].type, force_int, &fs)) continue;
             DxNode *fnd = arena_alloc(arena, sizeof(*fnd));
@@ -87,7 +88,8 @@ int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
         }
     }
     const MirType *eff_ret = ret_ty_override ? ret_ty_override : fn->ret_type;
-    if (eff_ret && eff_ret->kind == MIR_TY_RESULT) eff_ret = eff_ret->inner;
+    if (eff_ret && eff_ret->kind == MIR_TY_RESULT && (!ret_val || !ret_val->is_result))
+        eff_ret = eff_ret->inner;
     if (has_ret && eff_ret && eff_ret->kind != MIR_TY_VOID) {
         DxSort rs;
         if (dx_sort_from_mir_type(eff_ret, force_int, &rs)) {

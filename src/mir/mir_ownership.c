@@ -1,5 +1,6 @@
 #include "still/mir.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef enum {
@@ -824,8 +825,23 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 }
             }
             if (emit_diags) {
+                int self_mut_or_once = 0;
+                if (in->op == MIR_OP_BOX_LAMBDA_CALL && in->has_src_path) {
+                    const MirType *bt = mir_resolve_path_type(m, fn, &in->src_path);
+                    int lkind = (bt && bt->kind == MIR_TY_BOX_LAMBDA) ? bt->lambda_kind : (int)in->int_imm;
+                    self_mut_or_once = (lkind == 1 || lkind == 2);
+                }
                 for (uint32_t i = 0; i < in->arg_count; ++i) {
                     const MirCallArg *ai = &in->args[i];
+                    if ((in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) &&
+                        in->has_src_path &&
+                        (self_mut_or_once || ai->mode == MIR_MODE_MUT ||
+                         ai->mode == MIR_MODE_TAKE || ai->mode == MIR_MODE_OUT) &&
+                        mir_paths_may_overlap(&in->src_path, &ai->path, env->facts)) {
+                        mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                     "indirect/lambda callee overlaps call argument and violates exclusivity",
+                                     "copy the argument or avoid borrowing the callable itself");
+                    }
                     /* `out` arguments may start uninitialized (caller-allocated slot). */
                     if (ai->mode != MIR_MODE_OUT)
                         check_require_live_col(fn, env, &ai->path, in->line, in->col, diags);
@@ -914,12 +930,16 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             break;
 
         case MIR_OP_ATOMIC_STORE:
+            if (in->has_dst_path && emit_diags)
+                check_require_live(fn, env, &in->dst_path, in->line, diags);
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             if (in->has_dst_path) mark_live(env, &in->dst_path);
             break;
 
         case MIR_OP_ATOMIC_CAS:
+            if (in->has_dst_path && emit_diags)
+                check_require_live(fn, env, &in->dst_path, in->line, diags);
             if (in->has_src_path && emit_diags)
                 check_require_live(fn, env, &in->src_path, in->line, diags);
             if (in->has_src2_path && emit_diags)
@@ -998,6 +1018,20 @@ static void transfer_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 const MirCallArg *ai = &in->args[i];
                 if (ai->mode != MIR_MODE_OUT && emit_diags)
                     check_require_live_col(fn, env, &ai->path, in->line, in->col, diags);
+                if (emit_diags) {
+                    for (uint32_t j = 0; j < in->arg_count; ++j) {
+                        if (i == j) continue;
+                        const MirCallArg *aj = &in->args[j];
+                        if ((ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_TAKE || ai->mode == MIR_MODE_OUT) &&
+                            mir_paths_may_overlap(&ai->path, &aj->path, env->facts)) {
+                            if (i < j || (aj->mode != MIR_MODE_MUT && aj->mode != MIR_MODE_TAKE && aj->mode != MIR_MODE_OUT)) {
+                                mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
+                                             "overlapping arguments in spawned task violate exclusivity",
+                                             "pass disjoint indices/fields or synchronize through atomic<T>/mutex<T>");
+                            }
+                        }
+                    }
+                }
                 if (ai->mode == MIR_MODE_TAKE && !path_type_is_copy(m, fn, &ai->path))
                     mark_moved_at(arena, env, &ai->path, in->line, in->col);
                 else if (ai->mode == MIR_MODE_OUT)
@@ -1101,15 +1135,31 @@ int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diag
     in_env[0] = entry;
     reached[0] = 1;
 
-    uint32_t *queue = arena_alloc(&work, sizeof(*queue) * (bc * 8 + 16));
-    uint32_t qh = 0, qt = 0;
-    queue[qt++] = 0;
+    uint32_t qcap = bc * 2u + 16u;
+    uint32_t *queue = malloc(sizeof(*queue) * qcap);
+    unsigned char *in_queue = calloc(bc, 1);
+    if (!queue || !in_queue) {
+        free(queue);
+        free(in_queue);
+        arena_free(&work);
+        mir_diag_add(diags, MIR_ERR_OWNERSHIP, fn->line, fn->name,
+                     "out of memory during ownership analysis", NULL);
+        return 0;
+    }
+    uint32_t qh = 0, qt = 0, qcnt = 0;
+    queue[qt] = 0;
+    qt = (qt + 1u) % qcap;
+    qcnt = 1u;
+    in_queue[0] = 1;
 
-    /* Fixed-point propagation with a safety bound against degenerate graphs. */
-    uint32_t max_steps = bc * 64 + 64;
+    /* Worklist fixed-point propagation with deduplication and fail-closed bound. */
+    uint32_t max_steps = (bc > 0x00FFFFFFu) ? 0xFFFFFFFFu : (bc * 256u + 4096u);
     uint32_t steps = 0;
-    while (qh != qt && steps < max_steps) {
-        uint32_t bi = queue[qh++ % (bc * 8 + 16)];
+    while (qcnt > 0 && steps < max_steps) {
+        uint32_t bi = queue[qh];
+        qh = (qh + 1u) % qcap;
+        qcnt--;
+        in_queue[bi] = 0;
         ++steps;
         OwnEnv out = env_clone(&work, &in_env[bi]);
         transfer_block(&work, m, fn, &fn->blocks[bi], &out, diags, 0);
@@ -1133,15 +1183,47 @@ int mir_check_ownership(const MirModule *m, const MirFunc *fn, MirDiagList *diag
             uint32_t target = succs[s];
             OwnEnv edge = env_clone(&work, &out);
             edge.facts = edge_facts[s];
+            int enqueue = 0;
             if (!reached[target]) {
                 in_env[target] = edge;
                 reached[target] = 1;
-                queue[qt++ % (bc * 8 + 16)] = target;
+                enqueue = 1;
             } else if (env_merge(&work, &in_env[target], &edge)) {
-                queue[qt++ % (bc * 8 + 16)] = target;
+                enqueue = 1;
+            }
+            if (enqueue && !in_queue[target]) {
+                if (qcnt == qcap) {
+                    uint32_t new_cap = qcap * 2u;
+                    uint32_t *nq = malloc(sizeof(*nq) * new_cap);
+                    if (!nq) {
+                        free(queue);
+                        free(in_queue);
+                        arena_free(&work);
+                        mir_diag_add(diags, MIR_ERR_OWNERSHIP, fn->line, fn->name,
+                                     "out of memory growing ownership worklist", NULL);
+                        return 0;
+                    }
+                    for (uint32_t qi = 0; qi < qcnt; ++qi)
+                        nq[qi] = queue[(qh + qi) % qcap];
+                    free(queue);
+                    queue = nq;
+                    qcap = new_cap;
+                    qh = 0;
+                    qt = qcnt;
+                }
+                queue[qt] = target;
+                qt = (qt + 1u) % qcap;
+                qcnt++;
+                in_queue[target] = 1;
             }
         }
     }
+    if (qcnt > 0) {
+        mir_diag_add(diags, MIR_ERR_OWNERSHIP, fn->line, fn->name,
+                     "ownership analysis failed to converge (fail-closed)", NULL);
+    }
+    free(queue);
+    free(in_queue);
 
     /* Final diagnostic pass on converged environments. */
     for (uint32_t bi = 0; bi < bc; ++bi) {

@@ -809,6 +809,60 @@ pub fn u64 vsub_clamp([]i32 s) { return s.clamp(2..100).len; }
     print("  [ok] Vir slice (fill/copy/try_copy_from/sort/count-perm/cmp/find/dyn-range/clamp) & vec_edit (insert/drain/±step/try_*)")
 
 
+def test_vir_phase2_only_regressions(td: Path):
+    if not HAS_STRICT:
+        print("  [skip] cvc5/ethos unavailable; skipping --vir-only Phase 2 regressions")
+        return
+
+    # VIR-C2/C3: merged non-scalar result<Pair, i32> must NOT silently skip @ensures_ok.
+    res_bad = """
+struct Pair { i32 a; i32 b; }
+@ensures_ok(result.a == 42)
+pub fn result<Pair, i32> bad_merge(bool flag) {
+    if (flag) {
+        return ok(Pair{a: 1, b: 2});
+    } else {
+        return ok(Pair{a: 42, b: 2});
+    }
+}
+"""
+    r = run_still(td, "v_p2_c3_bad.wky", res_bad, ["--vir-only"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # VIR-C9: @strong_fault_rollback must check slice/vec metadata (not only sym).
+    rb_vec_bad = """
+@strong_fault_rollback
+@no_abort
+pub fn result<i32, i32> bad_vec_rb(mut vec<i32> v, bool fail) {
+    v.push(99);
+    if (fail) { return err(1); }
+    return ok(0);
+}
+"""
+    r = run_still(td, "v_p2_c9_bad.wky", rb_vec_bad, ["--vir-only"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # VIR-M19: Bool < Bool must be rejected cleanly instead of emitting invalid SMT-LIB2.
+    r = run_still(td, "v_p2_m19_bool_lt.wky",
+                  "pub fn bool bad_blt(bool a, bool b) { return a < b; }\n",
+                  ["--vir-only"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # VIR-M3: signed vs unsigned mixed arithmetic check fails closed under --vir-only.
+    r = run_still(td, "v_p2_m3_ok.wky",
+                  "@no_abort\n@requires(x < 100)\n@ensures(ret == x + 1)\npub fn u32 ok_u(u32 x) { return x + 1; }\n",
+                  ["--vir-only"])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+    # VIR-C8: vec_edit wraparound / bounds rejection under --vir-only.
+    r = run_still(td, "v_p2_c8_bad.wky",
+                  "@no_abort\npub fn void bad_ext(mut vec<i32> v, []i32 s) requires v.len == v.cap { v.extend(s); }\n",
+                  ["--vir-only"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    print("  [ok] Vir --vir-only Phase 2 regressions (VIR-C2/C3/C8/C9, VIR-M3/M19)")
+
+
 def main():
     print("Running Phase 2.0 Vir & SoundnessM0 test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-vir-p2-") as d:
@@ -816,6 +870,7 @@ def main():
         test_vir_end_to_end(td)
         test_vir_parity_and_ens_isolation(td)
         test_vir_slice_and_vec_edit(td)
+        test_vir_phase2_only_regressions(td)
         test_lean_m0_soundness(td)
     print("Phase 2.0 Vir & SoundnessM0 tests PASSED!")
 

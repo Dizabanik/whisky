@@ -458,6 +458,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                         free(ebuf);
                         mv.res_err = en; mv.err_w = ew; mv.err_sgn = esgn; mv.err_bool = eb;
                     } else mv.res_err = NULL;
+                    mv.ok_val = NULL;
+                    mv.err_val = NULL;
                     vals[li] = mv;
                 } else if (first.is_slice) {
                     VirVal mv = first;
@@ -487,6 +489,8 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                     for (uint32_t e = 1; e < ec; ++e)
                         if (in_edges[bi][e].vals[li].slice_src_local != ssrc) { ssrc = MIR_NO_LOCAL; break; }
                     mv.slice_src_local = ssrc;
+                    mv.is_full_sub = 0;
+                    mv.sub_lo = NULL;
                     if (first.is_vec) {
                         const char *mc = vir_fmt(arena, "_ae%u", aseq++);
                         buf = NULL; sz = 0; mf = open_memstream(&buf, &sz);
@@ -1454,8 +1458,9 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 } else if (kind != MIR_VEC_DRAIN) {
                     const char *ov = vir_fmt(arena, "_ae%u", aseq++);
                     strarr_push(&decls, vir_fmt(arena, "(declare-const %s Bool)", ov));
-                    strarr_push(&decls, vir_fmt(arena, "(assert (=> %s (and %s (bvule %s (_ bv9223372036854775807 64)))))",
-                                                ov, bounds, new_len_expr));
+                    const char *nw = (kind == MIR_VEC_DRAIN) ? "true" : vir_fmt(arena, "(bvuge %s %s)", new_len_expr, added);
+                    strarr_push(&decls, vir_fmt(arena, "(assert (= %s (and %s %s (bvule %s (_ bv9223372036854775807 64)))))",
+                                                ov, bounds, nw, new_len_expr));
                     ok_sym = ov;
                 }
                 const char *na = vir_fmt(arena, "_s%u", seq++);
@@ -1773,7 +1778,9 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 if (in->dst_local >= lc || !in->has_src_path || !in->has_src2_path ||
                     in->src_path.root_local >= lc || in->src2_path.root_local >= lc) goto unsupp;
                 VirVal lv = vals[in->src_path.root_local], rv = vals[in->src2_path.root_local];
-                if (!lv.valid || !rv.valid || lv.width != rv.width || lv.is_bool != rv.is_bool) goto unsupp;
+                if (!lv.valid || !rv.valid || lv.width != rv.width || lv.is_bool != rv.is_bool ||
+                    (!lv.is_bool && lv.is_signed != rv.is_signed)) goto unsupp;
+                if (lv.is_bool && in->sub_op != MIR_CMP_EQ && in->sub_op != MIR_CMP_NE) goto unsupp;
                 if (lv.is_float || rv.is_float) {
                     const char *cs = vir_fmt(arena, "_s%u", seq++);
                     strarr_push(&decls, vir_fmt(arena, "(declare-const %s Bool)", cs));
@@ -2275,7 +2282,17 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             if (fn->ensures_ok_expr && fn->ensures_ok_expr[0]) {
                 int valid_ret = (has_ret && vals[t->ret_path.root_local].valid);
                 int is_res_r = (valid_ret && vals[t->ret_path.root_local].is_result);
-                if (is_res_r && !vals[t->ret_path.root_local].res_ok) {
+                int provably_err = is_res_r && vals[t->ret_path.root_local].sym &&
+                                   (!strcmp(vals[t->ret_path.root_local].sym, "0") ||
+                                    !strcmp(vals[t->ret_path.root_local].sym, "(_ bv0 64)"));
+                if (is_res_r && !vals[t->ret_path.root_local].res_ok && !provably_err) {
+                    free(decls.items); free(obs.items);
+                    snprintf(err_buf, err_cap,
+                             "vir: merged non-scalar result<T, E> lacks tracked ok payload for @ensures_ok in '%s' (fail-closed)",
+                             fn->name);
+                    return 0;
+                }
+                if (provably_err && !vals[t->ret_path.root_local].res_ok) {
                     /* Guaranteed err(...) return; skip @ensures_ok. */
                 } else {
                     const char *rsym = is_res_r ? vals[t->ret_path.root_local].res_ok
@@ -2381,6 +2398,26 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                    pc, entry_vals, vals,
                                    vir_fmt(arena, "(= %s %s)", vals[lid].elems[k], entry_vals[lid].elems[k]), pc_assume);
                         }
+                    } else if (vals[lid].is_slice) {
+                        add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + pi * 8u, MIR_OP_NOP, MIR_BIN_ADD,
+                               vals[lid].width, vals[lid].is_signed, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                               vir_fmt(arena, "rollback=%s", fn->params[pi].name), pc, entry_vals, vals,
+                               vir_fmt(arena, "(= %s %s)", vals[lid].sym, entry_vals[lid].sym), pc_assume);
+                        if (vals[lid].slice_len && entry_vals[lid].slice_len)
+                            add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + pi * 8u + 1u, MIR_OP_NOP, MIR_BIN_ADD,
+                                   64, 0, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                                   vir_fmt(arena, "rollback=%s.len", fn->params[pi].name), pc, entry_vals, vals,
+                                   vir_fmt(arena, "(= %s %s)", vals[lid].slice_len, entry_vals[lid].slice_len), pc_assume);
+                        if (vals[lid].slice_base && entry_vals[lid].slice_base)
+                            add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + pi * 8u + 2u, MIR_OP_NOP, MIR_BIN_ADD,
+                                   64, 0, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                                   vir_fmt(arena, "rollback=%s.base", fn->params[pi].name), pc, entry_vals, vals,
+                                   vir_fmt(arena, "(= %s %s)", vals[lid].slice_base, entry_vals[lid].slice_base), pc_assume);
+                        if (vals[lid].is_vec && vals[lid].vec_cap && entry_vals[lid].vec_cap)
+                            add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + pi * 8u + 3u, MIR_OP_NOP, MIR_BIN_ADD,
+                                   64, 0, t->line, t->col, VIR_OB_FAULT_ENSURES,
+                                   vir_fmt(arena, "rollback=%s.cap", fn->params[pi].name), pc, entry_vals, vals,
+                                   vir_fmt(arena, "(= %s %s)", vals[lid].vec_cap, entry_vals[lid].vec_cap), pc_assume);
                     } else {
                         add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + pi, MIR_OP_NOP, MIR_BIN_ADD,
                                vals[lid].width, vals[lid].is_signed, t->line, t->col, VIR_OB_FAULT_ENSURES,

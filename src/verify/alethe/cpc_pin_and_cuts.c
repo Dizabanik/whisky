@@ -164,6 +164,45 @@ WkyAletheStatus wky_ethos_verify_cpc_tlimit(const char *smt_problem_path,
         return is_incomplete ? WKY_ALETHE_TRUST_FORBIDDEN : WKY_ALETHE_CARCARA_REJECTED;
     }
     free(cout);
+    {
+        FILE *pf = fopen(proof_path, "rb");
+        if (!pf) {
+            if (report_out) *report_out = rep;
+            snprintf(err_buf, err_cap, "failed re-opening verified CPC proof '%s' for digest", proof_path);
+            return WKY_ALETHE_CARCARA_REJECTED;
+        }
+        size_t pcap = 4096, plen = 0;
+        unsigned char *pbuf = malloc(pcap);
+        if (!pbuf) {
+            fclose(pf);
+            if (report_out) *report_out = rep;
+            snprintf(err_buf, err_cap, "out of memory hashing CPC proof");
+            return WKY_ALETHE_CARCARA_REJECTED;
+        }
+        for (;;) {
+            if (plen == pcap) {
+                size_t ncap = pcap * 2;
+                if (ncap <= pcap) { free(pbuf); fclose(pf); snprintf(err_buf, err_cap, "CPC proof too large to hash"); return WKY_ALETHE_CARCARA_REJECTED; }
+                unsigned char *nb = realloc(pbuf, ncap);
+                if (!nb) { free(pbuf); fclose(pf); snprintf(err_buf, err_cap, "out of memory hashing CPC proof"); return WKY_ALETHE_CARCARA_REJECTED; }
+                pbuf = nb;
+                pcap = ncap;
+            }
+            size_t got = fread(pbuf + plen, 1, pcap - plen, pf);
+            plen += got;
+            if (got == 0) break;
+        }
+        int io_err = ferror(pf);
+        fclose(pf);
+        if (io_err) {
+            free(pbuf);
+            if (report_out) *report_out = rep;
+            snprintf(err_buf, err_cap, "I/O error hashing CPC proof '%s'", proof_path);
+            return WKY_ALETHE_CARCARA_REJECTED;
+        }
+        still_sha256_hex(pbuf, plen, rep.proof_sha256);
+        free(pbuf);
+    }
     rep.carcara_passed = 1;
     if (report_out) *report_out = rep;
     return WKY_ALETHE_OK;
@@ -1516,7 +1555,9 @@ static void scan_expr_for_bv_cuts(const SmtCmdVec *cmds, const char *logic,
                 if (va) cut_list_add(cuts, sa);
                 int vd = va && (cut_list_has(cuts, sd) || certify_cut(cmds, logic, pd, pld, 1u, sd, cpc_sig_path, require_external, deadline_ms));
                 if (vd) cut_list_add(cuts, sd);
-                if (va && vd) {
+                int vn = cut_list_has(cuts, nzd) || certify_cut(cmds, logic, pd, pld, 1u, nzd, cpc_sig_path, require_external, deadline_ms);
+                if (vn) cut_list_add(cuts, nzd);
+                if (va && vd && vn) {
                     const char *pe[3] = { sa, sd, nzd };
                     size_t ple[3] = { strlen(sa), strlen(sd), strlen(nzd) };
                     if (certify_cut(cmds, logic, pe, ple, 3u, eqg, cpc_sig_path, require_external, deadline_ms))

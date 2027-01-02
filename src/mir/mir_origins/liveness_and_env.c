@@ -199,8 +199,32 @@ int can_contain_raw_pointer(const MirModule *m, const MirType *type, unsigned de
     }
 }
 
+static int type_contains_box_lambda(const MirModule *m, const MirType *t, unsigned depth) {
+    if (!t || depth > 32) return 0;
+    if (t->kind == MIR_TY_BOX_LAMBDA) return 1;
+    if (t->kind == MIR_TY_ARRAY || t->kind == MIR_TY_VEC ||
+        t->kind == MIR_TY_OPTION || t->kind == MIR_TY_RESULT ||
+        t->kind == MIR_TY_OWNER || t->kind == MIR_TY_HEAP ||
+        t->kind == MIR_TY_SHARED || t->kind == MIR_TY_ATOMIC_SHARED)
+        return type_contains_box_lambda(m, t->inner, depth + 1) ||
+               type_contains_box_lambda(m, t->error, depth + 1);
+    if (t->kind == MIR_TY_STRUCT) {
+        const MirStruct *s = mir_find_struct(m, t->name);
+        for (uint32_t i = 0; s && i < s->field_count; ++i)
+            if (type_contains_box_lambda(m, s->fields[i].type, depth + 1)) return 1;
+    }
+    if (t->kind == MIR_TY_ENUM) {
+        const MirEnum *e = mir_find_enum(m, t->name);
+        for (uint32_t v = 0; e && v < e->variant_count; ++v)
+            for (uint32_t a = 0; a < e->variants[v].payload_count; ++a)
+                if (type_contains_box_lambda(m, e->variants[v].payload_types[a], depth + 1)) return 1;
+    }
+    return 0;
+}
+
 int retains_origins(const MirModule *m, const MirType *type) {
-    return mir_type_is_view(m, type) || can_contain_raw_pointer(m, type, 0);
+    return mir_type_is_view(m, type) || can_contain_raw_pointer(m, type, 0) ||
+           type_contains_box_lambda(m, type, 0);
 }
 
 int is_integer_storage(const MirType *type) {

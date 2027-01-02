@@ -874,6 +874,10 @@ end Whisky.Solution
                            "ExportHijack", "DbgTraceHelper", "TransitiveDbg"]:
                 run([lean_bin, f"--root={td}", f"{src_nm}.lean", "-o", f"{src_nm}.olean"], env=lenv, cwd=td, check=True)
 
+            # Direct-source adversarial modules are now rejected BEFORE `lean` elaboration
+            # by the L1/L2 source prefilter AND still verified against the post-elaboration
+            # env audit directly on their compiled `.olean`s.
+            transitive_mods = {"TransitiveExtern", "TransitiveInit", "TransitiveAxiom", "TransitiveDbg"}
             for bad_mod, expect_tag in [
                 ("MacroImplBy", "Compiled Execution Ledger FAILED"),
                 ("TransitiveExtern", "Compiled Execution Ledger FAILED"),
@@ -887,6 +891,9 @@ end Whisky.Solution
                 ("ExportHijack", "Compiled Execution Ledger FAILED"),
                 ("TransitiveDbg", "Compiled Execution Ledger FAILED"),
             ]:
+                ra = run([lean_bin, "--run", AUDIT_SCRIPT, bad_mod], env=lenv)
+                audit_tag = "AUDIT_LOGICAL_FAIL" if "Logical" in expect_tag else "AUDIT_COMPILED_FAIL"
+                assert ra.returncode != 0 and audit_tag in ra.stderr, (bad_mod, ra.stdout, ra.stderr)
                 rb = run([
                     STILL, "--qed-leaf",
                     "--qed-challenge", str(ch1),
@@ -896,7 +903,14 @@ end Whisky.Solution
                     "--qed-env-audit", AUDIT_SCRIPT,
                     "--qed-tier", "L1",
                 ], env=lenv)
-                assert rb.returncode != 0 and expect_tag in rb.stderr, (bad_mod, rb.stdout, rb.stderr)
+                if bad_mod in transitive_mods:
+                    assert rb.returncode != 0 and expect_tag in rb.stderr, (bad_mod, rb.stdout, rb.stderr)
+                else:
+                    assert rb.returncode != 0 and (
+                        expect_tag in rb.stderr
+                        or "Logical Axiom Ledger REJECTED" in rb.stderr
+                        or "Compiled Execution Ledger REJECTED" in rb.stderr
+                    ), (bad_mod, rb.stdout, rb.stderr)
 
             # (f) Spoofed `Init/Cheat.lean` overlaid in candidate LEAN_PATH must NOT bypass stdlib check!
             spoof_dir = td / "spoof_root"

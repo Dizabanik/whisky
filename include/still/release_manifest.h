@@ -49,6 +49,7 @@ typedef struct WkyReleaseOpts {
     int cache_enabled;
     int concurrency_checked;
     int asm_gate_checked;
+    uint64_t asm_worst_stack_bytes;
 } WkyReleaseOpts;
 
 /* Load and validate an optional TOML-style release policy file.

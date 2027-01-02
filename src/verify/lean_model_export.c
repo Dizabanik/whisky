@@ -185,7 +185,7 @@ static const char *LM_PRELUDE =
     "  if 0 ≤ lo ∧ lo ≤ hi ∧ hi.toNat ≤ xs.length ∧ step > 0 then\n"
     "    .ok (wky_lsplice_step_go lo.toNat hi.toNat step.toNat 0 xs src)\n"
     "  else .error .outOfBounds\n\n"
-    "def wky_resolve_dyn_range (raw_s raw_e raw_step : Int64) (flags : BitVec 64) (len : Nat) :\n"
+    "def wky_resolve_dyn_range_int (lo0_in hi0_in st_in : Int) (flags : BitVec 64) (len : Nat) :\n"
     "    WResult (Int × Int × Int) :=\n"
     "  let fv := flags.toNat\n"
     "  let has_s := (fv &&& 1) != 0\n"
@@ -195,17 +195,20 @@ static const char *LM_PRELUDE =
     "  let e_rel := has_e && (fv &&& 16) != 0\n"
     "  let is_cnt := has_e && (fv &&& 32) != 0\n"
     "  let has_step := (fv &&& 2048) != 0\n"
-    "  let lo0 := if has_s then raw_s.toInt else 0\n"
-    "  let hi0 := if has_e then raw_e.toInt else Int.ofNat len\n"
+    "  let lo0 := if has_s then lo0_in else 0\n"
+    "  let hi0 := if has_e then hi0_in else Int.ofNat len\n"
     "  let lo := if s_rel then Int.ofNat len - lo0 else lo0\n"
     "  let hi1 := if e_rel then Int.ofNat len - hi0 else hi0\n"
     "  let hi2 := if is_cnt then lo + hi1 else if is_inc then hi1 + 1 else hi1\n"
-    "  let st := if has_step then raw_step.toInt else 1\n"
+    "  let st := if has_step then st_in else 1\n"
     "  if (s_rel && (lo0 < 0 || lo0 > Int.ofNat len)) || (e_rel && (hi0 < 0 || hi0 > Int.ofNat len)) || st ≤ 0 then\n"
     "    .error .outOfBounds\n"
     "  else if 0 ≤ lo ∧ lo ≤ hi2 ∧ hi2 ≤ Int.ofNat len then\n"
     "    .ok (lo, hi2, st)\n"
     "  else .error .outOfBounds\n\n"
+    "def wky_resolve_dyn_range (raw_s raw_e raw_step : Int64) (flags : BitVec 64) (len : Nat) :\n"
+    "    WResult (Int × Int × Int) :=\n"
+    "  wky_resolve_dyn_range_int raw_s.toInt raw_e.toInt raw_step.toInt flags len\n\n"
     "def wky_vsort {α : Type} {n : Nat} (le : α → α → Bool) (xs : Vector α n) : Vector α n :=\n"
     "  ⟨(wky_lsort le xs.toList).toArray, by\n"
     "    rw [List.size_toArray, wky_lsort_len, Vector.length_toList]⟩\n\n"
@@ -276,8 +279,9 @@ static int lm_is_sint(const MirType *t) {
 static const char *lm_safe_name(Arena *arena, const char *raw) {
     if (!raw || !raw[0]) return "_anon";
     size_t n = strlen(raw);
-    char *out = arena_alloc(arena, n + 4);
+    char *out = arena_alloc(arena, n + 6);
     size_t k = 0;
+    if (raw[0] >= '0' && raw[0] <= '9') out[k++] = '_';
     for (size_t i = 0; i < n; ++i) {
         char c = raw[i];
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -294,7 +298,22 @@ static const char *lm_safe_name(Arena *arena, const char *raw) {
         !strcmp(out, "fun") || !strcmp(out, "type") || !strcmp(out, "id") ||
         !strcmp(out, "with") || !strcmp(out, "have") || !strcmp(out, "show") ||
         !strcmp(out, "open") || !strcmp(out, "theorem") || !strcmp(out, "lemma") ||
-        !strcmp(out, "structure") || !strcmp(out, "inductive")) {
+        !strcmp(out, "structure") || !strcmp(out, "inductive") ||
+        !strcmp(out, "private") || !strcmp(out, "protected") || !strcmp(out, "noncomputable") ||
+        !strcmp(out, "opaque") || !strcmp(out, "axiom") || !strcmp(out, "section") ||
+        !strcmp(out, "namespace") || !strcmp(out, "variable") || !strcmp(out, "universe") ||
+        !strcmp(out, "class") || !strcmp(out, "instance") || !strcmp(out, "abbrev") ||
+        !strcmp(out, "example") || !strcmp(out, "import") || !strcmp(out, "attribute") ||
+        !strcmp(out, "syntax") || !strcmp(out, "macro") || !strcmp(out, "notation") ||
+        !strcmp(out, "infix") || !strcmp(out, "infixl") || !strcmp(out, "infixr") ||
+        !strcmp(out, "prefix") || !strcmp(out, "postfix") || !strcmp(out, "forall") ||
+        !strcmp(out, "exists") || !strcmp(out, "from") || !strcmp(out, "this") ||
+        !strcmp(out, "sorry") || !strcmp(out, "admit") || !strcmp(out, "deriving") ||
+        !strcmp(out, "mutual") || !strcmp(out, "partial") || !strcmp(out, "unsafe") ||
+        !strcmp(out, "local") || !strcmp(out, "scoped") || !strcmp(out, "export") ||
+        !strcmp(out, "elab") || !strcmp(out, "macro_rules") || !strcmp(out, "elab_rules") ||
+        !strcmp(out, "initialize") || !strcmp(out, "builtin_initialize") ||
+        !strcmp(out, "set_option") || !strcmp(out, "extends") || !strcmp(out, "rec")) {
         out[k++] = '_';
         out[k] = '\0';
     }
@@ -1648,8 +1667,13 @@ static int lm_emit_back_lambda(LmCtx *ctx, const char *ret_val,
     LmCtx bctx = *ctx;
     bctx.out = bf;
     bctx.loans = bloans;
-    if (ret_path && ret_path->proj_count == 0 && ret_path->root_local < lc)
-        (void)lm_writeback_local(&bctx, ret_path->root_local, "_ret'", benv, 1, 0);
+    if (ret_path && ret_path->root_local < lc) {
+        if (ret_path->proj_count == 0) {
+            (void)lm_writeback_local(&bctx, ret_path->root_local, "_ret'", benv, 1, 0);
+        } else if (!lm_store_path(&bctx, ret_path, "_ret'", benv, 1)) {
+            bctx.failed = 1;
+        }
+    }
     ctx->tmp_seq = bctx.tmp_seq;
     if (bctx.failed) {
         ctx->failed = 1;
@@ -1901,6 +1925,11 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
         }
         break;
     case MIR_OP_VEC_RESERVE:
+        if (in->has_dst_path && in->dst_path.proj_count != 0) {
+            snprintf(ctx->err, ctx->err_cap, "lean-model: projected vec_reserve unsupported in '%s'", fn->name);
+            ctx->failed = 1;
+            break;
+        }
         if (in->has_dst_path && !in->dst_path.proj_count && in->dst_path.root_local < lc &&
             in->has_src_path && ctx->vec_cap) {
             uint32_t vl = in->dst_path.root_local;
@@ -1940,6 +1969,11 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
         }
         break;
     case MIR_OP_VEC_PUSH:
+        if (in->has_dst_path && in->dst_path.proj_count != 0) {
+            snprintf(ctx->err, ctx->err_cap, "lean-model: projected vec_push unsupported in '%s'", fn->name);
+            ctx->failed = 1;
+            break;
+        }
         if (in->has_dst_path && in->has_src_path && !in->dst_path.proj_count && in->dst_path.root_local < lc) {
             uint32_t vl = in->dst_path.root_local;
             const char *v = lm_load_path(ctx, &in->src_path, env, ind);
@@ -1959,6 +1993,11 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
         }
         break;
     case MIR_OP_VEC_POP:
+        if (in->has_src_path && in->src_path.proj_count != 0) {
+            snprintf(ctx->err, ctx->err_cap, "lean-model: projected vec_pop unsupported in '%s'", fn->name);
+            ctx->failed = 1;
+            break;
+        }
         if (in->has_src_path && !in->src_path.proj_count && in->src_path.root_local < lc) {
             uint32_t vl = in->src_path.root_local;
             const char *pr = lm_fresh(ctx, "_pop");
@@ -2264,7 +2303,7 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
                                                MIR_SLICE_START_FROM_END | MIR_SLICE_END_FROM_END | MIR_SLICE_COUNT);
                     const char *dv = lm_fresh(ctx, "_dr");
                     lm_indent(ctx->out, ind);
-                    fprintf(ctx->out, "let %s ← wky_resolve_dyn_range (Int64.ofInt (%s)) (Int64.ofInt (%s)) (0 : Int64) (BitVec.ofNat 64 %u) (%s).length\n",
+                    fprintf(ctx->out, "let %s ← wky_resolve_dyn_range_int (%s) (%s) (0 : Int) (BitVec.ofNat 64 %u) (%s).length\n",
                             dv, raw_lo, raw_hi ? raw_hi : "(0 : Int)", rflags, sl);
                     char *lb = arena_alloc(ctx->arena, strlen(dv) + 8), *hb = arena_alloc(ctx->arena, strlen(dv) + 8);
                     sprintf(lb, "%s.1", dv); sprintf(hb, "%s.2.1", dv);
@@ -2327,6 +2366,20 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
                         nv, r, l, op, r);
             else
                 fprintf(ctx->out, "let %s := (%s) %s (%s)\n", nv, l, op, r);
+        } else if (in->op == MIR_OP_CHECKED_BINOP && w > 0 &&
+                   (in->sub_op == MIR_BIN_SHL || in->sub_op == MIR_BIN_SHR)) {
+            const char *lbv = lm_as_bv_expr(ctx->arena, l, dt);
+            const char *rbv = lm_as_bv_expr(ctx->arena, r, dt);
+            const char *ri = lm_to_int_expr(ctx->arena, r, lm_unwrap_ty(mir_resolve_path_type(ctx->mod, fn, &in->src2_path)));
+            const char *bv_res = lm_fresh(ctx, "_bvs");
+            const char *sh_op = (in->sub_op == MIR_BIN_SHL) ? "BitVec.shiftLeft"
+                                                            : (sgn ? "BitVec.sshiftRight" : "BitVec.ushiftRight");
+            fprintf(ctx->out,
+                    "let %s ← if 0 ≤ (%s) ∧ (%s) < %d then .ok (%s (%s) (Int.toNat (%s))) else .error .shiftOutOfRange\n",
+                    bv_res, ri, ri, w, sh_op, lbv, ri);
+            (void)rbv;
+            env[in->dst_local] = lm_wrap_sint_from_bv(ctx->arena, bv_res, dt);
+            break;
         } else if (in->op == MIR_OP_CHECKED_BINOP && w > 0 && in->sub_op <= MIR_BIN_MOD) {
             const char *fn_nm = NULL;
             switch (in->sub_op) {
@@ -2340,6 +2393,23 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
             const char *bv_res = lm_fresh(ctx, "_bv");
             fprintf(ctx->out, "let %s ← %s (%s) (%s)\n", bv_res, fn_nm,
                     lm_as_bv_expr(ctx->arena, l, dt), lm_as_bv_expr(ctx->arena, r, dt));
+            env[in->dst_local] = lm_wrap_sint_from_bv(ctx->arena, bv_res, dt);
+            break;
+        } else if (in->op == MIR_OP_WRAP_BINOP && w > 0 &&
+                   (in->sub_op == MIR_BIN_DIV || in->sub_op == MIR_BIN_MOD)) {
+            const char *fn_nm = (in->sub_op == MIR_BIN_DIV)
+                                    ? (sgn ? "wky_cdiv_sbv" : "wky_cdiv_u")
+                                    : (sgn ? "wky_cmod_sbv" : "wky_cmod_u");
+            const char *bv_res = lm_fresh(ctx, "_bvd");
+            fprintf(ctx->out, "let %s ← %s (%s) (%s)\n", bv_res, fn_nm,
+                    lm_as_bv_expr(ctx->arena, l, dt), lm_as_bv_expr(ctx->arena, r, dt));
+            env[in->dst_local] = lm_wrap_sint_from_bv(ctx->arena, bv_res, dt);
+            break;
+        } else if (w > 0 && sgn && in->sub_op == MIR_BIN_SHR) {
+            const char *ri = lm_to_int_expr(ctx->arena, r, lm_unwrap_ty(mir_resolve_path_type(ctx->mod, fn, &in->src2_path)));
+            const char *bv_res = lm_fresh(ctx, "_bva");
+            fprintf(ctx->out, "let %s := BitVec.sshiftRight (%s) (Int.toNat (%s))\n",
+                    bv_res, lm_as_bv_expr(ctx->arena, l, dt), ri);
             env[in->dst_local] = lm_wrap_sint_from_bv(ctx->arena, bv_res, dt);
             break;
         } else {
@@ -2429,10 +2499,24 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
             fprintf(ctx->out, "let %s : Int := %s\n", nv, lm_to_int_expr(ctx->arena, l, st));
             env[in->dst_local] = nv;
         } else if (st && st->kind == MIR_TY_MATH_INT && dw > 0) {
-            fprintf(ctx->out, "let %s := BitVec.ofInt %d (%s)\n", nv, dw, l);
+            if (in->int_imm == MIR_CAST_CHECKED) {
+                if (ds) {
+                    fprintf(ctx->out, "let %s ← if wky_bv_smin %d ≤ (%s) ∧ (%s) ≤ wky_bv_smax %d then .ok (BitVec.ofInt %d (%s)) else .error .overflow\n",
+                            nv, dw, l, l, dw, dw, l);
+                } else {
+                    fprintf(ctx->out, "let %s ← if 0 ≤ (%s) ∧ (%s) < 2 ^ %d then .ok (BitVec.ofInt %d (%s)) else .error .overflow\n",
+                            nv, l, l, dw, dw, l);
+                }
+            } else {
+                fprintf(ctx->out, "let %s := BitVec.ofInt %d (%s)\n", nv, dw, l);
+            }
             env[in->dst_local] = lm_wrap_sint_from_bv(ctx->arena, nv, dt);
-        } else {
+        } else if (st && dt && st->kind == dt->kind) {
             env[in->dst_local] = l;
+        } else {
+            snprintf(ctx->err, ctx->err_cap, "lean-model: unsupported cast in '%s'", fn->name);
+            ctx->failed = 1;
+            return;
         }
         break;
     }
@@ -2537,7 +2621,12 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
         if ((st && st->kind == MIR_TY_OPTION && lm_is_mut_view_ty(st->inner)) ||
             (st && st->kind == MIR_TY_RESULT && in->variant_index == 1 && lm_is_mut_view_ty(st->inner))) {
             uint32_t srl = in->src_path.root_local;
-            if (in->src_path.proj_count == 0 && srl < lc && ctx->loans[srl].active && ctx->loans[srl].is_back) {
+            if (in->src_path.proj_count != 0) {
+                snprintf(ctx->err, ctx->err_cap, "lean-model: projected mutable enum payload writeback unsupported in '%s'", fn->name);
+                ctx->failed = 1;
+                return;
+            }
+            if (srl < lc && ctx->loans[srl].active && ctx->loans[srl].is_back) {
                 char *r1 = arena_alloc(ctx->arena, strlen(nv) + 8);
                 sprintf(r1, "%s.1", nv);
                 char *r2 = arena_alloc(ctx->arena, strlen(nv) + 8);
@@ -2775,16 +2864,20 @@ static void lm_emit_inst(LmCtx *ctx, const MirInst *in, const char **env, int in
             case MIR_RMW_AND:  fprintf(ctx->out, "let %s := (%s) &&& (%s)\n", nv, cur, arg); break;
             case MIR_RMW_OR:   fprintf(ctx->out, "let %s := (%s) ||| (%s)\n", nv, cur, arg); break;
             case MIR_RMW_XOR:  fprintf(ctx->out, "let %s := (%s) ^^^ (%s)\n", nv, cur, arg); break;
-            case MIR_RMW_MIN:
+            case MIR_RMW_MIN: {
+                int rsgn = 0; (void)lm_bv_width(ty, &rsgn);
                 fprintf(ctx->out, "let %s := if %s (%s) (%s) then (%s) else (%s)\n",
-                        nv, lm_is_sint(ty) ? "BitVec.slt" : "BitVec.ult",
+                        nv, rsgn ? "BitVec.slt" : "BitVec.ult",
                         lm_as_bv_expr(ctx->arena, cur, ty), lm_as_bv_expr(ctx->arena, arg, ty), cur, arg);
                 break;
-            case MIR_RMW_MAX:
+            }
+            case MIR_RMW_MAX: {
+                int rsgn = 0; (void)lm_bv_width(ty, &rsgn);
                 fprintf(ctx->out, "let %s := if %s (%s) (%s) then (%s) else (%s)\n",
-                        nv, lm_is_sint(ty) ? "BitVec.slt" : "BitVec.ult",
+                        nv, rsgn ? "BitVec.slt" : "BitVec.ult",
                         lm_as_bv_expr(ctx->arena, arg, ty), lm_as_bv_expr(ctx->arena, cur, ty), cur, arg);
                 break;
+            }
             default: fprintf(ctx->out, "let %s := %s\n", nv, arg); break;
             }
             if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc) env[in->dst_local] = cur;
@@ -2832,36 +2925,91 @@ static uint32_t lm_find_merge(const MirFunc *fn, uint32_t t, uint32_t e, uint32_
     if (t == stop_bb) return t;
     if (e == stop_bb) return e;
     uint32_t nb = fn->block_count;
-    unsigned char *rt = calloc(nb, 1), *re = calloc(nb, 1);
+    if (t >= nb || e >= nb) return stop_bb;
+    /* Compute exact post-dominators on the subgraph stopping at stop_bb via
+     * iterative bitset intersection, then select the closest common post-dominator. */
+    size_t words = ((size_t)nb + 63u) / 64u;
+    unsigned char *in_sub = calloc(nb, 1);
+    uint64_t *pdom = calloc((size_t)nb * words, sizeof(uint64_t));
+    uint64_t *tmp = calloc(words, sizeof(uint64_t));
     uint32_t *stk = malloc(sizeof(uint32_t) * nb);
-    if (!rt || !re || !stk) { free(rt); free(re); free(stk); return stop_bb; }
+    if (!in_sub || !pdom || !tmp || !stk) {
+        free(in_sub); free(pdom); free(tmp); free(stk);
+        return stop_bb;
+    }
     uint32_t sp = 0;
-    stk[sp++] = t; rt[t] = 1;
+    in_sub[t] = 1; stk[sp++] = t;
+    if (!in_sub[e]) { in_sub[e] = 1; stk[sp++] = e; }
     while (sp > 0) {
         uint32_t u = stk[--sp];
         if (u == stop_bb) continue;
         const MirTerm *tm = &fn->blocks[u].term;
-        if (tm->kind == MIR_TERM_BR && tm->target < nb && !rt[tm->target]) { rt[tm->target] = 1; stk[sp++] = tm->target; }
-        else if (tm->kind == MIR_TERM_COND_BR) {
-            if (tm->target < nb && !rt[tm->target]) { rt[tm->target] = 1; stk[sp++] = tm->target; }
-            if (tm->else_target < nb && !rt[tm->else_target]) { rt[tm->else_target] = 1; stk[sp++] = tm->else_target; }
+        if (tm->kind == MIR_TERM_BR && tm->target < nb && !in_sub[tm->target]) {
+            in_sub[tm->target] = 1; stk[sp++] = tm->target;
+        } else if (tm->kind == MIR_TERM_COND_BR) {
+            if (tm->target < nb && !in_sub[tm->target]) { in_sub[tm->target] = 1; stk[sp++] = tm->target; }
+            if (tm->else_target < nb && !in_sub[tm->else_target]) { in_sub[tm->else_target] = 1; stk[sp++] = tm->else_target; }
         }
     }
-    sp = 0;
-    stk[sp++] = e; re[e] = 1;
+    for (uint32_t u = 0; u < nb; ++u) {
+        if (!in_sub[u]) continue;
+        uint64_t *row = pdom + (size_t)u * words;
+        const MirTerm *tm = &fn->blocks[u].term;
+        int is_exit = (u == stop_bb) || (tm->kind != MIR_TERM_BR && tm->kind != MIR_TERM_COND_BR);
+        if (is_exit) {
+            row[u >> 6] |= (1ULL << (u & 63u));
+        } else {
+            for (uint32_t v = 0; v < nb; ++v)
+                if (in_sub[v]) row[v >> 6] |= (1ULL << (v & 63u));
+        }
+    }
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (uint32_t u = 0; u < nb; ++u) {
+            if (!in_sub[u] || u == stop_bb) continue;
+            const MirTerm *tm = &fn->blocks[u].term;
+            uint32_t succs[2]; uint32_t sc = 0;
+            if (tm->kind == MIR_TERM_BR && tm->target < nb && in_sub[tm->target])
+                succs[sc++] = tm->target;
+            else if (tm->kind == MIR_TERM_COND_BR) {
+                if (tm->target < nb && in_sub[tm->target]) succs[sc++] = tm->target;
+                if (tm->else_target < nb && in_sub[tm->else_target]) succs[sc++] = tm->else_target;
+            }
+            if (sc == 0) continue;
+            memcpy(tmp, pdom + (size_t)succs[0] * words, words * sizeof(uint64_t));
+            for (uint32_t s = 1; s < sc; ++s) {
+                const uint64_t *sr = pdom + (size_t)succs[s] * words;
+                for (size_t w = 0; w < words; ++w) tmp[w] &= sr[w];
+            }
+            tmp[u >> 6] |= (1ULL << (u & 63u));
+            uint64_t *row = pdom + (size_t)u * words;
+            if (memcmp(row, tmp, words * sizeof(uint64_t)) != 0) {
+                memcpy(row, tmp, words * sizeof(uint64_t));
+                changed = 1;
+            }
+        }
+    }
+    /* Intersect pdom[t] and pdom[e], then pick the unique closest common post-dominator
+     * (the candidate whose pdom set contains all other candidates). */
+    const uint64_t *pt = pdom + (size_t)t * words;
+    const uint64_t *pe = pdom + (size_t)e * words;
+    for (size_t w = 0; w < words; ++w) tmp[w] = pt[w] & pe[w];
     uint32_t found = stop_bb;
-    while (sp > 0) {
-        uint32_t u = stk[--sp];
-        if (rt[u] && u != t && u != e) { found = u; break; }
-        if (u == stop_bb) continue;
-        const MirTerm *tm = &fn->blocks[u].term;
-        if (tm->kind == MIR_TERM_BR && tm->target < nb && !re[tm->target]) { re[tm->target] = 1; stk[sp++] = tm->target; }
-        else if (tm->kind == MIR_TERM_COND_BR) {
-            if (tm->target < nb && !re[tm->target]) { re[tm->target] = 1; stk[sp++] = tm->target; }
-            if (tm->else_target < nb && !re[tm->else_target]) { re[tm->else_target] = 1; stk[sp++] = tm->else_target; }
+    for (uint32_t m = 0; m < nb; ++m) {
+        if (!((tmp[m >> 6] >> (m & 63u)) & 1ULL) || m == t || m == e) continue;
+        const uint64_t *pm = pdom + (size_t)m * words;
+        int contains_all = 1;
+        for (size_t w = 0; w < words; ++w) {
+            uint64_t cm = tmp[w];
+            /* Ignore t and e if they were excluded above. */
+            if (w == (t >> 6)) cm &= ~(1ULL << (t & 63u));
+            if (w == (e >> 6)) cm &= ~(1ULL << (e & 63u));
+            if ((pm[w] & cm) != cm) { contains_all = 0; break; }
         }
+        if (contains_all) { found = m; break; }
     }
-    free(rt); free(re); free(stk);
+    free(in_sub); free(pdom); free(tmp); free(stk);
     return found;
 }
 
@@ -2948,16 +3096,35 @@ static uint32_t lm_collect_join_locals(const LmCtx *ctx, uint32_t t, uint32_t e,
             if (in->is_ghost) continue;
             if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
                 written[in->dst_local] = 1;
-            if (in->has_dst_path && in->dst_path.root_local < lc)
-                written[in->dst_path.root_local] = 1;
+            if (in->has_dst_path && in->dst_path.root_local < lc) {
+                uint32_t dl = in->dst_path.root_local;
+                written[dl] = 1;
+                if (ctx->loans && ctx->loans[dl].active) {
+                    if (ctx->loans[dl].is_back) {
+                        for (uint32_t k = 0; k < ctx->loans[dl].back_cnt; ++k)
+                            if (ctx->loans[dl].back_paths[k].root_local < lc)
+                                written[ctx->loans[dl].back_paths[k].root_local] = 1;
+                    } else if (ctx->loans[dl].root_local < lc) {
+                        written[ctx->loans[dl].root_local] = 1;
+                    }
+                }
+            }
+            if (in->op == MIR_OP_ATOMIC_CAS && in->cas_has_expected_out && in->has_src_path &&
+                in->src_path.root_local < lc)
+                written[in->src_path.root_local] = 1;
             if (in->op == MIR_OP_VEC_POP && in->has_src_path && in->src_path.root_local < lc)
                 written[in->src_path.root_local] = 1;
-            if (in->op == MIR_OP_CALL) {
-                const MirFunc *c = in->callee_name ? mir_find_func(ctx->mod, in->callee_name) : NULL;
-                for (uint32_t ai = 0; c && ai < c->param_count && ai < in->arg_count; ++ai)
-                    if ((c->params[ai].mode == MIR_MODE_MUT || c->params[ai].mode == MIR_MODE_OUT) &&
-                        in->args[ai].path.root_local < lc)
+            if (in->op == MIR_OP_CALL || in->op == MIR_OP_BOX_LAMBDA_CALL || in->op == MIR_OP_CALL_INDIRECT) {
+                const MirFunc *c = (in->op == MIR_OP_CALL && in->callee_name) ? mir_find_func(ctx->mod, in->callee_name) : NULL;
+                for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
+                    int is_w = (c && ai < c->param_count)
+                                   ? (c->params[ai].mode == MIR_MODE_MUT || c->params[ai].mode == MIR_MODE_OUT)
+                                   : (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT);
+                    if (is_w && in->args[ai].path.root_local < lc)
                         written[in->args[ai].path.root_local] = 1;
+                }
+                if (in->op == MIR_OP_BOX_LAMBDA_CALL && in->has_src_path && in->src_path.root_local < lc)
+                    written[in->src_path.root_local] = 1;
             }
         }
     }
@@ -3155,6 +3322,21 @@ static void lm_emit_cfg(LmCtx *ctx, uint32_t bi, uint32_t stop_bb, int loop_idx,
             for (uint32_t l = 0; l < lc; ++l)
                 if (tc[l] != ec[l]) ctx->vec_cap[l] = NULL;
         }
+        /* Never leave ctx->loans pinned to the else-branch loan map after a diamond merge. */
+        if (lc) {
+            for (uint32_t l = 0; l < lc; ++l) {
+                if (tl[l].active != el[l].active ||
+                    tl[l].is_sub != el[l].is_sub ||
+                    tl[l].is_back != el[l].is_back ||
+                    tl[l].root_local != el[l].root_local ||
+                    tl[l].proj_count != el[l].proj_count ||
+                    tl[l].sub_lo != el[l].sub_lo ||
+                    tl[l].sub_hi != el[l].sub_hi ||
+                    tl[l].sub_step != el[l].sub_step) {
+                    ctx->loans[l].active = 0;
+                }
+            }
+        }
         if (ctx->failed) return;
 
         if (!t_reach && !e_reach) {
@@ -3316,7 +3498,7 @@ static void lm_emit_func_contracts(Arena *arena, FILE *out, const MirModule *mod
     for (uint32_t i = 0; i < pc; ++i) fprintf(out, " %s", lm_safe_name(arena, fn->params[i].name));
     fprintf(out, " with | .ok r => %s_post", sn);
     for (uint32_t i = 0; i < pc; ++i) fprintf(out, " %s", lm_safe_name(arena, fn->params[i].name));
-    fputs(" r | .error .diverge => True | .error _ => False\n\n", out);
+    fputs(" r | .error _ => False\n\n", out);
 }
 
 static int lm_type_has_nested_mut_view(const MirType *t, int depth) {
@@ -3414,8 +3596,39 @@ static int lm_emit_func(Arena *arena, FILE *out, const MirModule *mod, const Mir
         uint32_t *lv = lc ? arena_alloc(arena, sizeof(*lv) * lc) : NULL;
         uint32_t lvc = 0;
         for (uint32_t l = 0; l < lc; ++l) {
-            if (fn->locals[l].is_ghost || fn->locals[l].is_temp) continue;
-            if (lm_type_supported(mod, fn->locals[l].type, 0)) lv[lvc++] = l;
+            if (fn->locals[l].is_ghost) continue;
+            if (!lm_type_supported(mod, fn->locals[l].type, 0)) continue;
+            if (fn->locals[l].is_temp) {
+                /* Keep temps that cross block boundaries into/within the loop. */
+                int used_in_lp = 0, def_outside = 0, cross_blk = 0;
+                uint32_t def_blk = UINT32_MAX;
+                for (uint32_t bi = 0; bi < nb; ++bi) {
+                    const MirBlock *blk = &fn->blocks[bi];
+                    int blk_def = 0, blk_use = 0;
+                    for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                        const MirInst *in = &blk->insts[ii];
+                        if (in->dst_local == l || (in->has_dst_path && in->dst_path.root_local == l))
+                            blk_def = 1;
+                        if ((in->has_src_path && in->src_path.root_local == l) ||
+                            (in->has_src2_path && in->src2_path.root_local == l))
+                            blk_use = 1;
+                        for (uint32_t ai = 0; ai < in->arg_count; ++ai)
+                            if (in->args[ai].path.root_local == l) blk_use = 1;
+                    }
+                    if (blk->term.kind == MIR_TERM_COND_BR && blk->term.cond_local == l) blk_use = 1;
+                    if ((blk->term.kind == MIR_TERM_RET || blk->term.kind == MIR_TERM_FAULT_RET) &&
+                        blk->term.has_ret_path && blk->term.ret_path.root_local == l) blk_use = 1;
+                    if (blk_def && !in_lp[bi]) def_outside = 1;
+                    if (blk_use && in_lp[bi]) used_in_lp = 1;
+                    if (blk_def && in_lp[bi]) {
+                        if (def_blk != UINT32_MAX && def_blk != bi) cross_blk = 1;
+                        def_blk = bi;
+                    }
+                    if (blk_use && in_lp[bi] && def_blk != bi) cross_blk = 1;
+                }
+                if (!(used_in_lp && (def_outside || cross_blk))) continue;
+            }
+            lv[lvc++] = l;
         }
         DxNode *l_dec = NULL;
         DxVar *l_vars = NULL;
@@ -4401,6 +4614,10 @@ int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
         snprintf(lean_ver, sizeof(lean_ver), "%s", vout);
         free(vout);
     }
+    const char *lean_path_env = getenv("LEAN_PATH");
+    char lphash[65] = "";
+    if (lean_path_env && lean_path_env[0])
+        still_sha256_hex((const unsigned char *)lean_path_env, strlen(lean_path_env), lphash);
 
     char mhash[65], phash[65], key_hex[65];
     still_sha256_hex((const unsigned char *)mbuf, msz, mhash);
@@ -4412,25 +4629,28 @@ int wky_verify_lean_goal_cached(const char *model_path, const char *proof_path,
         still_sha256_hex((const unsigned char *)goal->theorem, strlen(goal->theorem), thash);
         still_sha256_hex((const unsigned char *)goal->prop, strlen(goal->prop), ghash);
     }
-    char key_in[512];
-    int kn = snprintf(key_in, sizeof(key_in), "lmv3|%u|%s|%s|%s|%s|%s",
-                      WKY_MIR_CHECKER_VERSION, mhash, phash, lean_ver, thash, ghash);
+    char key_in[640];
+    int kn = snprintf(key_in, sizeof(key_in), "lmv4|%u|%s|%s|%s|%s|%s|%s",
+                      WKY_MIR_CHECKER_VERSION, mhash, phash, lean_ver, lphash, thash, ghash);
     still_sha256_hex((const unsigned char *)key_in, (size_t)kn, key_hex);
 
     const char *cdir = (cache_dir && cache_dir[0]) ? cache_dir : ".wky_cache/lean_models";
     char cfile[1152];
     snprintf(cfile, sizeof(cfile), "%s/%s.ok", cdir, key_hex);
     if (use_cache) {
-        size_t csz = 0;
-        char *cbuf = lm_read_file(cfile, &csz);
-        if (cbuf) {
-            int ok_receipt = (csz >= 64 && strncmp(cbuf, key_hex, 64) == 0);
-            free(cbuf);
-            if (ok_receipt) {
-                free(mbuf); free(pbuf);
-                if (cache_hit_out) *cache_hit_out = 1;
-                if (goal && goal->receipt) memcpy(goal->receipt, key_hex, 65);
-                return 1;
+        struct stat cst;
+        if (lstat(cfile, &cst) == 0 && S_ISREG(cst.st_mode)) {
+            size_t csz = 0;
+            char *cbuf = lm_read_file(cfile, &csz);
+            if (cbuf) {
+                int ok_receipt = (csz >= 64 && strncmp(cbuf, key_hex, 64) == 0);
+                free(cbuf);
+                if (ok_receipt) {
+                    free(mbuf); free(pbuf);
+                    if (cache_hit_out) *cache_hit_out = 1;
+                    if (goal && goal->receipt) memcpy(goal->receipt, key_hex, 65);
+                    return 1;
+                }
             }
         }
     }

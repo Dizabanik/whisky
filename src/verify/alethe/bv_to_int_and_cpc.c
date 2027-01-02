@@ -626,7 +626,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
                ass[0].kind == B2IS_BV && ass[1].kind == B2IS_BV &&
                ass[0].width + ass[1].width <= 128u) {
         uint32_t nw = ass[0].width + ass[1].width;
-        char pb[48]; fmt_pow2(ass[1].width, pb);
+        char pb[96]; fmt_pow2_256(ass[1].width, pb);
         fprintf(f, "(+ (* %s %s) %s)", aes[0], pb, aes[1]);
         unsigned __int128 mv = bv_max_u128(nw);
         if (nw < 128u) {
@@ -759,9 +759,9 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
                 fputs(aes[0], f);
                 *sort_out = ass[0];
             } else {
-                char pb[48]; fmt_pow2((uint32_t)sh, pb);
+                char pb[96]; fmt_pow2_256((uint32_t)sh, pb);
                 if (ctx->signed_mode) {
-                    char hb[48], mb[48]; fmt_pow2(w - 1u, hb); fmt_pow2(w, mb);
+                    char hb[96], mb[96]; fmt_pow2_256(w - 1u, hb); fmt_pow2_256(w, mb);
                     fprintf(f, "(- (mod (+ (* %s %s) %s) %s) %s)", aes[0], pb, hb, mb, hb);
                     *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w) };
                 } else {
@@ -770,7 +770,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
                         fprintf(f, "(* %s %s)", aes[0], pb);
                         *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = ass[0].max_val << (uint32_t)sh };
                     } else {
-                        char mb[48]; fmt_pow2(w, mb);
+                        char mb[96]; fmt_pow2_256(w, mb);
                         fprintf(f, "(mod (* %s %s) %s)", aes[0], pb, mb);
                         *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = max_w };
                     }
@@ -786,7 +786,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
                 fputs(aes[0], f);
                 *sort_out = ass[0];
             } else {
-                char pb[48]; fmt_pow2((uint32_t)sh, pb);
+                char pb[96]; fmt_pow2_256((uint32_t)sh, pb);
                 fprintf(f, "(div %s %s)", aes[0], pb);
                 *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = ass[0].max_val >> (uint32_t)sh };
             }
@@ -798,7 +798,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
             } else if (sh == 0) {
                 fputs(aes[0], f);
             } else {
-                char pb[48]; fmt_pow2((uint32_t)sh, pb);
+                char pb[96]; fmt_pow2_256((uint32_t)sh, pb);
                 fprintf(f, "(div %s %s)", aes[0], pb);
             }
             *sort_out = (B2ISort){ .kind = B2IS_BV, .width = w, .max_val = bv_max_u128(w) };

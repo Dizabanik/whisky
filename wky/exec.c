@@ -374,18 +374,34 @@ static char *read_small_file(const char *path) {
     return buf;
 }
 
+static uint64_t hash_tool_env(void) {
+    static const char *const keys[] = {
+        "PATH", "WKY_ETHOS_CPC_SIG", "WKY_CON_AGUA_BIN", "LEAN_PATH",
+        "WKY_CVC5_TLIMIT_MS", "WKY_CPC_JOBS", NULL
+    };
+    uint64_t h = 14695981039346656037ULL;
+    for (int i = 0; keys[i]; ++i) {
+        const char *v = getenv(keys[i]);
+        h = wky_fnv1a64(keys[i], strlen(keys[i])) ^ (h * 1099511628211ULL);
+        if (v) h = wky_fnv1a64(v, strlen(v)) ^ (h * 1099511628211ULL);
+    }
+    return h;
+}
+
 int wky_write_build_stamp(const char *stamp_path, const char *still_path, const StrVec *argv) {
     struct stat st;
     if (stat(still_path, &st) != 0) return 0;
     char *ser = serialize_argv(argv);
     if (!ser) return 0;
     uint64_t h = wky_fnv1a64(ser, strlen(ser));
+    uint64_t eh = hash_tool_env();
     FILE *f = fopen(stamp_path, "wb");
     if (!f) { free(ser); return 0; }
-    fprintf(f, "v1\n%lld\n%lld\n%016llx\n%s\n",
+    fprintf(f, "v2\n%lld\n%lld\n%016llx\n%016llx\n%s\n",
             (long long)stat_mtime_ns(&st),
             (long long)st.st_size,
             (unsigned long long)h,
+            (unsigned long long)eh,
             ser);
     int err = ferror(f);
     fclose(f);
@@ -419,8 +435,13 @@ static int deps_all_older(const char *dep_path, int64_t out_mtime) {
         if (!*p) break;
         size_t ti = 0;
         while (*p && !isspace((unsigned char)*p)) {
-            if (*p == '\\' && (p[1] == ' ' || p[1] == '\\' || p[1] == ':' || p[1] == '#')) {
+            if (*p == '\\' && (p[1] == ' ' || p[1] == '\\' || p[1] == ':' || p[1] == '#' || p[1] == '\t')) {
                 if (ti + 1 < sizeof(tok)) tok[ti++] = p[1];
+                p += 2;
+                continue;
+            }
+            if (*p == '$' && p[1] == '$') {
+                if (ti + 1 < sizeof(tok)) tok[ti++] = '$';
                 p += 2;
                 continue;
             }
@@ -458,10 +479,12 @@ int wky_is_build_fresh(const char *out_path, const char *dep_path, const char *s
     char *ser = serialize_argv(argv);
     if (!ser) { free(stamp); return 0; }
     uint64_t h = wky_fnv1a64(ser, strlen(ser));
-    char *expect = wky_asprintf("v1\n%lld\n%lld\n%016llx\n%s\n",
+    uint64_t eh = hash_tool_env();
+    char *expect = wky_asprintf("v2\n%lld\n%lld\n%016llx\n%016llx\n%s\n",
                                 (long long)stat_mtime_ns(&still_st),
                                 (long long)still_st.st_size,
                                 (unsigned long long)h,
+                                (unsigned long long)eh,
                                 ser);
     int match = (strcmp(stamp, expect) == 0);
     free(stamp);

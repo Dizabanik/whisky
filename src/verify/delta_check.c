@@ -978,10 +978,20 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
 
         DxSort old_ret_s = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
         DxSort new_ret_s = old_ret_s;
-        if (old_f->ret_type && old_f->ret_type->kind != MIR_TY_VOID)
-            dx_sort_from_mir_type(old_f->ret_type, use_math_int, &old_ret_s);
-        if (new_f->ret_type && new_f->ret_type->kind != MIR_TY_VOID)
-            dx_sort_from_mir_type(new_f->ret_type, use_math_int, &new_ret_s);
+        if (old_f->ret_type && old_f->ret_type->kind != MIR_TY_VOID &&
+            !dx_sort_from_mir_type(old_f->ret_type, use_math_int, &old_ret_s)) {
+            snprintf(err_buf, err_cap,
+                     "[%s] %s: unsupported old return type in delta check (fail-closed)",
+                     anchor_label, old_f->name);
+            return WKY_DELTA_REJECTED;
+        }
+        if (new_f->ret_type && new_f->ret_type->kind != MIR_TY_VOID &&
+            !dx_sort_from_mir_type(new_f->ret_type, use_math_int, &new_ret_s)) {
+            snprintf(err_buf, err_cap,
+                     "[%s] %s: unsupported new return type in delta check (fail-closed)",
+                     anchor_label, new_f->name);
+            return WKY_DELTA_REJECTED;
+        }
 
         int has_project = fd && fd->project_expr != NULL;
         if (!dx_sorts_equal(old_ret_s, new_ret_s) && !has_project) {
@@ -1029,9 +1039,11 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
                         return WKY_DELTA_REJECTED;
                     }
                     if (new_vars[j].sort.kind == DX_SORT_BV &&
-                        (en->sort.kind != DX_SORT_BV || en->sort.width > new_vars[j].sort.width)) {
+                        (en->sort.kind != DX_SORT_BV ||
+                         en->sort.width > new_vars[j].sort.width ||
+                         en->sort.is_signed != new_vars[j].sort.is_signed)) {
                         snprintf(err_buf, err_cap,
-                                 "[%s] %s: embed expression for '%s' has incompatible type/width",
+                                 "[%s] %s: embed expression for '%s' has incompatible type/width/signedness",
                                  anchor_label, old_f->name, new_vars[j].name);
                         return WKY_DELTA_REJECTED;
                     }

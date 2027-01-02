@@ -178,7 +178,8 @@ def main (args : List String) : IO UInt32 := do
     modulesChecked := modulesChecked + 1
     let mdata := env.header.moduleData[i]!
     for imp in mdata.imports do
-      if imp.module == `Lean || imp.module.getRoot == `Lean then
+      if imp.module == `Lean || imp.module.getRoot == `Lean ||
+         imp.module == `Lake || imp.module.getRoot == `Lake then
         compiledViolations := compiledViolations.concat s!"[{mname}] forbidden_import:{imp.module}"
     for cname in mdata.constNames do
       constsChecked := constsChecked + 1

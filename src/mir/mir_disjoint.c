@@ -29,7 +29,7 @@ static int normalize_affine(const MirSymExpr *e, AffineForm *out, unsigned depth
         return 1;
     case MIR_SYM_ADD_CONST:
         if (!e->lhs || !normalize_affine(e->lhs, out, depth + 1)) return 0;
-        out->offset += (__int128)e->value;
+        if (__builtin_add_overflow(out->offset, (__int128)e->value, &out->offset)) return 0;
         return 1;
     case MIR_SYM_MUL_CONST:
         if (!e->lhs || !normalize_affine(e->lhs, out, depth + 1)) return 0;
@@ -37,8 +37,8 @@ static int normalize_affine(const MirSymExpr *e, AffineForm *out, unsigned depth
             *out = (AffineForm){ .is_const = 1, .is_affine = 1, .offset = 0 };
             return 1;
         }
-        out->scale *= (__int128)e->scale;
-        out->offset *= (__int128)e->scale;
+        if (__builtin_mul_overflow(out->scale, (__int128)e->scale, &out->scale)) return 0;
+        if (__builtin_mul_overflow(out->offset, (__int128)e->scale, &out->offset)) return 0;
         return 1;
     case MIR_SYM_UNKNOWN:
         return 0;
@@ -77,11 +77,12 @@ int mir_sym_prove_ne(const MirSymExpr *a, const MirSymExpr *b, const MirFact *fa
         }
         /* Modular congruence: (k*i + c1) != (k*j + c2) when (c1 - c2) mod k != 0. */
         if (!fa.is_const && !fb.is_const && fa.scale != 0 && fa.scale == fb.scale) {
-            __int128 k = fa.scale < 0 ? -fa.scale : fa.scale;
-            if (k > 1) {
-                __int128 diff = fa.offset - fb.offset;
-                __int128 rem = diff % k;
-                if (rem != 0) return 1;
+            unsigned __int128 k = fa.scale < 0
+                ? (unsigned __int128)(-(fa.scale + 1)) + 1u
+                : (unsigned __int128)fa.scale;
+            if (k > 1u) {
+                unsigned __int128 diff = (unsigned __int128)fa.offset - (unsigned __int128)fb.offset;
+                if ((diff % k) != 0u) return 1;
             }
         }
         if (!fa.is_const && !fb.is_const && fa.local_id == fb.local_id &&

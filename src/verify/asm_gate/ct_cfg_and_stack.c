@@ -546,6 +546,12 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
             }
         }
     }
+    if (changed) {
+        snprintf(err_buf, err_cap,
+                 "asm-gate: ARM64 constant-time dataflow failed to converge for '%s' (fail-closed)",
+                 af->name);
+        return WKY_ASM_CT_VIOLATION;
+    }
 
     /* 4. Check every reachable instruction, forbid tail calls, and verify every `ret` exit path. */
     for (uint32_t b = 0; b < bc; ++b) {
@@ -826,6 +832,12 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             }
         }
     }
+    if (changed) {
+        snprintf(err_buf, err_cap,
+                 "asm-gate: x86-64 constant-time dataflow failed to converge for '%s' (fail-closed)",
+                 af->name);
+        return WKY_ASM_CT_VIOLATION;
+    }
 
     for (uint32_t b = 0; b < bc; ++b) {
         if (!reach[b]) continue;
@@ -985,18 +997,25 @@ WkyAsmStatus calc_stack_dfs(AsmFunc *funcs, uint32_t count, AsmFunc *cur,
                      (unsigned long long)mf->assurance.max_depth, cur->name);
             return WKY_ASM_RECURSION;
         }
-        uint64_t max_cycle_frame = cur->frame_bytes;
+        uint64_t sum_cycle_frames = cur->frame_bytes;
         for (uint32_t p = depth; p > 0; --p) {
             const AsmFunc *sf = stack[p - 1];
-            if (sf->frame_bytes > max_cycle_frame) max_cycle_frame = sf->frame_bytes;
+            if (sf != cur) {
+                if (__builtin_add_overflow(sum_cycle_frames, sf->frame_bytes, &sum_cycle_frames)) {
+                    snprintf(err_buf, err_cap,
+                             "stack accounting overflow summing recursion cycle frames for '%s'",
+                             cur->name);
+                    return WKY_ASM_STACK_EXCEEDED;
+                }
+            }
             if (sf == cur) break;
         }
         uint64_t extra = 0;
-        if (__builtin_mul_overflow(max_cycle_frame, (uint64_t)(mf->assurance.max_depth - 1u), &extra)) {
+        if (__builtin_mul_overflow(sum_cycle_frames, (uint64_t)(mf->assurance.max_depth - 1u), &extra)) {
             snprintf(err_buf, err_cap,
                      "stack accounting overflow computing @max_depth(%llu) * %llu bytes for '%s'",
                      (unsigned long long)mf->assurance.max_depth,
-                     (unsigned long long)max_cycle_frame, cur->name);
+                     (unsigned long long)sum_cycle_frames, cur->name);
             return WKY_ASM_STACK_EXCEEDED;
         }
         *out_bytes = extra;

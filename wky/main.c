@@ -850,6 +850,7 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
         for (size_t i = 0; i < compiled_objs.count; ++i) sv_push(&extra_check, compiled_objs.items[i]);
         for (size_t i = 0; i < o->bc_inputs.count; ++i) sv_push(&extra_check, o->bc_inputs.items[i]);
         if (eff_genesis) sv_push(&extra_check, eff_genesis);
+        if (eff_policy) sv_push(&extra_check, eff_policy);
         {
             char *edir = wky_dirname_dup(entry_owned);
             char *estem = wky_stem_dup(entry_owned);

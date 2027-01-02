@@ -1085,7 +1085,8 @@ int vir_resolve_vec_edit_bounds(Arena *arena, const MirInst *in, const VirVal *v
         if (!rem) rem = vir_fmt(arena, "(bvsub %s (bvsub %s %s))", vlen, hi, lo);
     }
     const char *new_len = (kind == MIR_VEC_DRAIN) ? rem : vir_fmt(arena, "(bvadd %s %s)", rem, added);
-    const char *fits_cap = vir_fmt(arena, "(and %s (bvule %s %s))", bounds, new_len, vcap);
+    const char *no_wrap = (kind == MIR_VEC_DRAIN) ? "true" : vir_fmt(arena, "(bvuge %s %s)", new_len, rem);
+    const char *fits_cap = vir_fmt(arena, "(and %s %s (bvule %s %s))", bounds, no_wrap, new_len, vcap);
     *lo_out = lo; *hi_out = hi;
     *step_out = step_s; *has_step_out = has_step;
     *new_len_out = new_len; *bounds_out = bounds;

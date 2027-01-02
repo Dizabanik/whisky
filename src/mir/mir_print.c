@@ -376,6 +376,20 @@ static void print_func_sig_into(Buf *b, const MirFunc *fn) {
                (unsigned long long)a->space_c1, (unsigned long long)a->space_c2,
                (unsigned long long)a->space_c0, a->effect_mask);
     if (a->is_noalloc) buf_printf(b, ",noalloc=1");
+    if (a->is_no_blocking) buf_printf(b, ",noblock=1");
+    if (a->is_no_syscall) buf_printf(b, ",nosys=1");
+    if (a->is_contract_v2) buf_printf(b, ",cv2=1");
+    if (a->is_math_fn) buf_printf(b, ",math=1");
+    if (a->is_spec_fn) buf_printf(b, ",spec=1");
+    if (a->is_proof_fn) buf_printf(b, ",proof=1");
+    if (a->induction_param) buf_printf(b, ",ind=%s", a->induction_param);
+    if (fn->is_extern) buf_printf(b, ",extern=1");
+    if (fn->is_c_abi) buf_printf(b, ",cabi=1");
+    if (fn->is_unsafe) buf_printf(b, ",unsafe=1");
+    if (fn->is_stdc_builtin) buf_printf(b, ",stdc=1");
+    if (fn->math_fn_admitted) buf_printf(b, ",madm=1");
+    if (fn->lean_term_proved) buf_printf(b, ",lterm=1");
+    if (fn->ret_refinement) buf_printf(b, ",retref=%s", fn->ret_refinement);
     if (fn->is_inline) buf_printf(b, ",inline=1");
     if (fn->is_cold) buf_printf(b, ",cold=1");
     if (fn->is_runtime_builtin) buf_printf(b, ",runtime_builtin=1");
@@ -419,6 +433,7 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
         buf_printf(b, "  local _%u (%s): ", l->id, l->name);
         print_type(b, l->type);
         if (l->is_param) buf_printf(b, " [param:%s]", mode_name(l->param_mode));
+        if (l->refinement_name) buf_printf(b, " [ref:%s]", l->refinement_name);
         if (l->is_ghost) buf_printf(b, " [ghost]");
         if (l->is_global) buf_printf(b, " [global]");
         buf_printf(b, ";\n");
@@ -457,16 +472,25 @@ static void print_func_into(Buf *b, const MirFunc *fn) {
                            (unsigned long long)in->int_imm_hi,
                            (unsigned long long)(uint64_t)in->int_imm);
             else if (in->op == MIR_OP_CONST_INT || in->op == MIR_OP_CONST_BOOL ||
-                     (in->op == MIR_OP_ALLOC && !in->has_src_path))
+                     (in->op == MIR_OP_ALLOC && !in->has_src_path) ||
+                     in->op == MIR_OP_SLICE_SUB || in->op == MIR_OP_SLICE_SPLIT ||
+                     in->op == MIR_OP_SLICE_COMPARE || in->op == MIR_OP_SLICE_QUERY ||
+                     in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_RANGE_GUARD ||
+                     in->op == MIR_OP_BOX_LAMBDA_NEW)
                 buf_printf(b, " imm=%lld", (long long)in->int_imm);
+            if (in->aux_name) buf_printf(b, " aux=%s", in->aux_name);
+            if (in->is_unchecked) buf_printf(b, " [unchecked]");
             if (in->op == MIR_OP_LOCK_ACQUIRE || in->op == MIR_OP_LOCK_RELEASE)
                 buf_printf(b, " lvl=%u", in->lock_level);
             if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
                 in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW ||
                 in->op == MIR_OP_ATOMIC_FENCE || in->op == MIR_OP_ATOMIC_WAIT)
-                buf_printf(b, " ord=%s", mem_order_name(in->mem_order));
-            if (in->op == MIR_OP_ATOMIC_CAS && in->cas_has_expected_out)
-                buf_printf(b, " fail=%s%s", mem_order_name(in->fail_order), in->is_weak_cas ? " [weak]" : "");
+                buf_printf(b, " ord=%s%s", mem_order_name(in->mem_order),
+                           in->atomic_from_typed ? " [typed]" : "");
+            if (in->op == MIR_OP_ATOMIC_CAS)
+                buf_printf(b, " fail=%s%s%s", mem_order_name(in->fail_order),
+                           in->is_weak_cas ? " [weak]" : "",
+                           in->cas_has_expected_out ? " [exp_out]" : "");
             if (in->op == MIR_OP_CONST_FLOAT)
                 buf_printf(b, " fimm=%.17g", in->float_imm);
             if (in->is_static_origin) buf_printf(b, " [static]");

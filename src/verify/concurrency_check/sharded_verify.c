@@ -142,9 +142,13 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
         const char *cond;
         ConcSym *exit_state;
     } ConcEdge;
-    ConcEdge *in_edges = arena_alloc(arena, sizeof(*in_edges) * bc * 4);
-    uint32_t *in_edge_cnt = arena_alloc(arena, sizeof(*in_edge_cnt) * bc);
-    memset(in_edge_cnt, 0, sizeof(*in_edge_cnt) * bc);
+    typedef struct {
+        ConcEdge *items;
+        uint32_t cnt;
+        uint32_t cap;
+    } ConcEdgeVec;
+    ConcEdgeVec *in_edges = arena_alloc(arena, sizeof(*in_edges) * bc);
+    memset(in_edges, 0, sizeof(*in_edges) * bc);
     const char **bb_pc = arena_alloc(arena, sizeof(*bb_pc) * bc);
     for (uint32_t b = 0; b < bc; ++b) bb_pc[b] = (b == 0) ? "true" : NULL;
 
@@ -168,25 +172,25 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
         if (b == 0) {
             memcpy(cur_st, state, sizeof(*cur_st) * (lc ? lc : 1));
         } else {
-            uint32_t ec = in_edge_cnt[b];
+            uint32_t ec = in_edges[b].cnt;
             if (ec == 0) continue;
             if (ec == 1) {
-                memcpy(cur_st, in_edges[b * 4 + 0].exit_state, sizeof(*cur_st) * (lc ? lc : 1));
-                bb_pc[b] = in_edges[b * 4 + 0].cond;
+                memcpy(cur_st, in_edges[b].items[0].exit_state, sizeof(*cur_st) * (lc ? lc : 1));
+                bb_pc[b] = in_edges[b].items[0].cond;
             } else {
                 const char *pc_nm = fmt_s(arena, "sh_pc_%u", tmp_id++);
                 fprintf(df, "(define-fun %s () Bool (or", pc_nm);
                 for (uint32_t ei = 0; ei < ec; ++ei)
-                    fprintf(df, " %s", in_edges[b * 4 + ei].cond);
+                    fprintf(df, " %s", in_edges[b].items[ei].cond);
                 fputs("))\n", df);
                 bb_pc[b] = pc_nm;
                 memset(cur_st, 0, sizeof(*cur_st) * (lc ? lc : 1));
                 for (uint32_t li = 0; li < lc; ++li) {
-                    ConcSym first = in_edges[b * 4 + 0].exit_state[li];
+                    ConcSym first = in_edges[b].items[0].exit_state[li];
                     if (!first.valid) continue;
                     int all_v = 1, same = 1;
                     for (uint32_t ei = 1; ei < ec; ++ei) {
-                        ConcSym o = in_edges[b * 4 + ei].exit_state[li];
+                        ConcSym o = in_edges[b].items[ei].exit_state[li];
                         if (!o.valid || o.sort.kind != first.sort.kind || o.sort.width != first.sort.width) {
                             all_v = 0; break;
                         }
@@ -199,13 +203,13 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
                     dx_emit_sort(df, first.sort);
                     fputc(' ', df);
                     for (uint32_t ei = 0; ei + 1 < ec; ++ei)
-                        fprintf(df, "(ite %s %s ", in_edges[b * 4 + ei].cond, in_edges[b * 4 + ei].exit_state[li].sym);
-                    fputs(in_edges[b * 4 + ec - 1].exit_state[li].sym, df);
+                        fprintf(df, "(ite %s %s ", in_edges[b].items[ei].cond, in_edges[b].items[ei].exit_state[li].sym);
+                    fputs(in_edges[b].items[ec - 1].exit_state[li].sym, df);
                     for (uint32_t ei = 0; ei + 1 < ec; ++ei) fputc(')', df);
                     fputs(")\n", df);
                     int any_hp = first.has_param, all_pp = first.pure_param;
                     for (uint32_t ei = 1; ei < ec; ++ei) {
-                        ConcSym o = in_edges[b * 4 + ei].exit_state[li];
+                        ConcSym o = in_edges[b].items[ei].exit_state[li];
                         any_hp |= o.has_param;
                         all_pp &= o.pure_param;
                     }
@@ -258,43 +262,51 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
             case MIR_OP_COPY:
             case MIR_OP_MOVE:
             case MIR_OP_LOAD:
-                if (in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc &&
-                    cur_st[in->src_path.root_local].valid) {
+                if (in->dst_local < lc) {
                     DxSort ds;
-                    if (conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
+                    if (in->has_src_path && in->src_path.root_local < lc &&
+                        cur_st[in->src_path.root_local].valid &&
+                        conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
                         ConcSym sv = cur_st[in->src_path.root_local];
                         cur_st[in->dst_local] = (ConcSym){
                             .sym = conc_coerce_bv(arena, &sv, ds),
                             .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
                         };
+                    } else {
+                        cur_st[in->dst_local] = (ConcSym){ .valid = 0 };
                     }
                 }
                 break;
             case MIR_OP_STORE:
             case MIR_OP_REINIT:
-                if (in->has_dst_path && in->has_src_path &&
-                    in->dst_path.root_local < lc && in->src_path.root_local < lc &&
-                    cur_st[in->src_path.root_local].valid) {
+                if (in->has_dst_path && in->dst_path.root_local < lc) {
                     DxSort ds;
-                    if (conc_bv_sort(fn->locals[in->dst_path.root_local].type, &ds)) {
+                    if (in->has_src_path && in->src_path.root_local < lc &&
+                        cur_st[in->src_path.root_local].valid &&
+                        conc_bv_sort(fn->locals[in->dst_path.root_local].type, &ds)) {
                         ConcSym sv = cur_st[in->src_path.root_local];
                         cur_st[in->dst_path.root_local] = (ConcSym){
                             .sym = conc_coerce_bv(arena, &sv, ds),
                             .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
                         };
+                    } else {
+                        cur_st[in->dst_path.root_local] = (ConcSym){ .valid = 0 };
                     }
                 }
                 break;
             case MIR_OP_CAST:
-                if (in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc &&
-                    cur_st[in->src_path.root_local].valid) {
+                if (in->dst_local < lc) {
                     DxSort ds;
-                    if (conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
+                    if (in->has_src_path && in->src_path.root_local < lc &&
+                        cur_st[in->src_path.root_local].valid &&
+                        conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
                         ConcSym sv = cur_st[in->src_path.root_local];
                         cur_st[in->dst_local] = (ConcSym){
                             .sym = conc_coerce_bv(arena, &sv, ds),
                             .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
                         };
+                    } else {
+                        cur_st[in->dst_local] = (ConcSym){ .valid = 0 };
                     }
                 }
                 break;
@@ -374,13 +386,24 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
             case MIR_OP_BOX_LAMBDA_CALL:
             case MIR_OP_ATOMIC_LOAD:
             case MIR_OP_ATOMIC_CAS:
+            case MIR_OP_ATOMIC_RMW:
+            case MIR_OP_CHAN_RECV:
+            case MIR_OP_UNOP:
                 /* Impure/non-parameter value: invalidate pure-parameter shard provenance! */
                 if (in->dst_local < lc) {
                     cur_st[in->dst_local] = (ConcSym){ .valid = 0, .has_param = 0, .pure_param = 0 };
                 }
                 break;
             case MIR_OP_LOCK_ACQUIRE:
-                if (in->has_src_path && in->src_path.root_local < lc) {
+                if (in->lock_level < 1 || in->lock_level > 64 || !in->has_src_path ||
+                    in->src_path.root_local >= lc) {
+                    fclose(df); free(decls);
+                    snprintf(err_buf, err_cap,
+                             "concurrency: @progress(sharded(%llu)) '%s' (line %u) requires lock_level in 1..64 and an explicit shard index",
+                             (unsigned long long)K, fn->name, in->line);
+                    return WKY_CONC_SHARD_GLOBAL_LOCK;
+                }
+                {
                     ConcSym ss_val = cur_st[in->src_path.root_local];
                     if (!ss_val.valid || !ss_val.pure_param || !ss_val.has_param) {
                         fclose(df); free(decls);
@@ -390,30 +413,63 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
                         return WKY_CONC_SHARD_NOT_SURJECTIVE;
                     }
                     if (shard_sym_cnt < 16) shard_syms[shard_sym_cnt++] = ss_val;
+                    else {
+                        fclose(df); free(decls);
+                        snprintf(err_buf, err_cap,
+                                 "concurrency: @progress(sharded(%llu)) '%s' exceeds 16 analyzed shard locks",
+                                 (unsigned long long)K, fn->name);
+                        return WKY_CONC_SHARD_GLOBAL_LOCK;
+                    }
                 }
                 break;
             default:
+                if (in->dst_local != MIR_NO_LOCAL && in->dst_local < lc)
+                    cur_st[in->dst_local] = (ConcSym){ .valid = 0 };
                 break;
             }
         }
         const MirTerm *t = &blk->term;
         if (t->kind == MIR_TERM_BR && t->target < bc) {
-            if (in_edge_cnt[t->target] < 4)
-                in_edges[t->target * 4 + in_edge_cnt[t->target]++] = (ConcEdge){ bb_pc[b], cur_st };
+            ConcEdgeVec *ev = &in_edges[t->target];
+            if (ev->cnt == ev->cap) {
+                uint32_t nc = ev->cap ? ev->cap * 2u : 4u;
+                ConcEdge *ni = arena_alloc(arena, sizeof(*ni) * nc);
+                if (ev->cnt) memcpy(ni, ev->items, sizeof(*ni) * ev->cnt);
+                ev->items = ni; ev->cap = nc;
+            }
+            ev->items[ev->cnt++] = (ConcEdge){ bb_pc[b], cur_st };
             if (--in_deg[t->target] == 0) q[qt++] = t->target;
         } else if (t->kind == MIR_TERM_COND_BR) {
-            const char *c_sym = (t->cond_local < lc && cur_st[t->cond_local].valid)
-                                    ? cur_st[t->cond_local].sym : "true";
+            const char *c_sym = NULL;
+            if (t->cond_local < lc && cur_st[t->cond_local].valid) {
+                c_sym = cur_st[t->cond_local].sym;
+            } else {
+                const char *uc = fmt_s(arena, "_uc_%u", tmp_id++);
+                fprintf(df, "(declare-const %s Bool)\n", uc);
+                c_sym = uc;
+            }
             const char *t_pc = fmt_s(arena, "(and %s %s)", bb_pc[b], c_sym);
             const char *e_pc = fmt_s(arena, "(and %s (not %s))", bb_pc[b], c_sym);
             if (t->target < bc) {
-                if (in_edge_cnt[t->target] < 4)
-                    in_edges[t->target * 4 + in_edge_cnt[t->target]++] = (ConcEdge){ t_pc, cur_st };
+                ConcEdgeVec *ev = &in_edges[t->target];
+                if (ev->cnt == ev->cap) {
+                    uint32_t nc = ev->cap ? ev->cap * 2u : 4u;
+                    ConcEdge *ni = arena_alloc(arena, sizeof(*ni) * nc);
+                    if (ev->cnt) memcpy(ni, ev->items, sizeof(*ni) * ev->cnt);
+                    ev->items = ni; ev->cap = nc;
+                }
+                ev->items[ev->cnt++] = (ConcEdge){ t_pc, cur_st };
                 if (--in_deg[t->target] == 0) q[qt++] = t->target;
             }
             if (t->else_target < bc) {
-                if (in_edge_cnt[t->else_target] < 4)
-                    in_edges[t->else_target * 4 + in_edge_cnt[t->else_target]++] = (ConcEdge){ e_pc, cur_st };
+                ConcEdgeVec *ev = &in_edges[t->else_target];
+                if (ev->cnt == ev->cap) {
+                    uint32_t nc = ev->cap ? ev->cap * 2u : 4u;
+                    ConcEdge *ni = arena_alloc(arena, sizeof(*ni) * nc);
+                    if (ev->cnt) memcpy(ni, ev->items, sizeof(*ni) * ev->cnt);
+                    ev->items = ni; ev->cap = nc;
+                }
+                ev->items[ev->cnt++] = (ConcEdge){ e_pc, cur_st };
                 if (--in_deg[t->else_target] == 0) q[qt++] = t->else_target;
             }
         }
@@ -490,14 +546,89 @@ static WkyConcStatus check_sharded_func(Arena *arena, const MirModule *mod,
             free(bsmt);
         }
 
-        /* Obligation 2: Constructive Surjectivity over all K shards (certified via cvc5 CPC+Ethos under --strict-cert!). */
+        /* Obligation 2: Constructive Surjectivity over all K shards (universal check for K > 64). */
         uint64_t check_shards[64];
         uint32_t check_cnt = 0;
         if (K <= 64) {
             for (uint64_t s = 0; s < K; ++s) check_shards[check_cnt++] = s;
         } else {
-            for (uint64_t s = 0; s < 32; ++s) check_shards[check_cnt++] = s;
-            for (uint64_t s = K - 32; s < K; ++s) check_shards[check_cnt++] = s;
+            char *usmt = NULL; size_t usz = 0;
+            FILE *uf = open_memstream(&usmt, &usz);
+            fputs("(set-logic ALL)\n", uf);
+            fprintf(uf, "(define-fun wky_req (");
+            for (uint32_t p = 0; p < pc; ++p) {
+                fprintf(uf, "(v_%s ", pvars[p].name);
+                dx_emit_sort(uf, pvars[p].sort);
+                fputc(')', uf);
+            }
+            fprintf(uf, ") Bool %s)\n", req_smt);
+            fprintf(uf, "(define-fun wky_shard (");
+            for (uint32_t p = 0; p < pc; ++p) {
+                fprintf(uf, "(v_%s ", pvars[p].name);
+                dx_emit_sort(uf, pvars[p].sort);
+                fputc(')', uf);
+            }
+            fputs(") ", uf);
+            dx_emit_sort(uf, shard_sym.sort);
+            fputc(' ', uf);
+            uint32_t olets = 0;
+            const char *dp = decls;
+            while ((dp = strstr(dp, "(define-fun ")) != NULL) {
+                dp += 12;
+                const char *ne = dp;
+                while (*ne && !isspace((unsigned char)*ne)) ne++;
+                char nm[128];
+                size_t nl = (size_t)(ne - dp);
+                if (nl >= sizeof(nm)) nl = sizeof(nm) - 1;
+                memcpy(nm, dp, nl); nm[nl] = '\0';
+                while (*ne && *ne != '(') ne++;
+                while (*ne && *ne != ')') ne++;
+                if (*ne == ')') ne++;
+                while (*ne && isspace((unsigned char)*ne)) ne++;
+                if (*ne == '(') {
+                    int dd = 0;
+                    while (*ne) { if (*ne == '(') dd++; else if (*ne == ')') { dd--; if (!dd) { ne++; break; } } ne++; }
+                } else { while (*ne && !isspace((unsigned char)*ne)) ne++; }
+                while (*ne && isspace((unsigned char)*ne)) ne++;
+                const char *be = ne;
+                if (*be == '(') {
+                    int dd = 0;
+                    while (*be) { if (*be == '(') dd++; else if (*be == ')') { dd--; if (!dd) { be++; break; } } be++; }
+                } else { while (*be && *be != ')' && !isspace((unsigned char)*be)) be++; }
+                fprintf(uf, "(let ((%s ", nm);
+                fwrite(ne, 1, (size_t)(be - ne), uf);
+                fputs(")) ", uf);
+                olets++;
+                dp = be;
+            }
+            fputs(shard_sym.sym, uf);
+            for (uint32_t l = 0; l < olets; ++l) fputc(')', uf);
+            fputs(")\n", uf);
+            fprintf(uf, "(declare-const _us (_ BitVec %u))\n", sw);
+            fprintf(uf, "(assert (bvult _us (_ bv%llu %u)))\n", (unsigned long long)K, sw);
+            fputs("(assert (forall (", uf);
+            for (uint32_t p = 0; p < pc; ++p) {
+                fprintf(uf, "(v_%s ", pvars[p].name);
+                dx_emit_sort(uf, pvars[p].sort);
+                fputc(')', uf);
+            }
+            fputs(") (not (and (wky_req", uf);
+            for (uint32_t p = 0; p < pc; ++p) fprintf(uf, " v_%s", pvars[p].name);
+            fputs(") (= (wky_shard", uf);
+            for (uint32_t p = 0; p < pc; ++p) fprintf(uf, " v_%s", pvars[p].name);
+            fputs(") _us)))))\n(check-sat)\n", uf);
+            fclose(uf);
+            char zerr[256] = "";
+            WkyZ3Status uz = wky_z3_check_smt(usmt, NULL, 0, zerr, sizeof(zerr));
+            free(usmt);
+            if (uz != WKY_Z3_UNSAT) {
+                free(decls);
+                snprintf(err_buf, err_cap,
+                         "concurrency: @progress(sharded(%llu)) '%s' could not prove universal surjectivity for K > 64 (fail-closed)",
+                         (unsigned long long)K, fn->name);
+                return WKY_CONC_SHARD_NOT_SURJECTIVE;
+            }
+            continue;
         }
 
         char witness_lits[64][16][96];

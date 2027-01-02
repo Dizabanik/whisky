@@ -84,18 +84,34 @@ int wky_abi_compute_layout(const MirModule *mod, const MirStruct *st, WkyAbiLayo
     memset(out, 0, sizeof(*out));
     out->struct_name = st->name;
     out->field_count = st->field_count;
-    uint64_t off = 0, max_a = 1, data_bytes = 0;
+    uint64_t off = 0, max_a = st->align_bytes ? (uint64_t)st->align_bytes : 1u, data_bytes = 0;
+    if (st->is_c_union) {
+        uint64_t max_sz = 0;
+        for (uint32_t i = 0; i < st->field_count; ++i) {
+            uint64_t fs = 0, fa = 0;
+            if (!mir_type_abi_sa(mod, st->fields[i].type, &fs, &fa, 0)) return 0;
+            out->field_offsets[i] = 0;
+            if (fs > max_sz) max_sz = fs;
+            if (!st->is_packed && fa > max_a) max_a = fa;
+        }
+        out->align = st->is_packed ? (st->align_bytes ? (uint64_t)st->align_bytes : 1u) : max_a;
+        out->total_size = align_up(max_sz, out->align);
+        out->pad_bytes = out->total_size >= max_sz ? (out->total_size - max_sz) : 0;
+        return 1;
+    }
     for (uint32_t i = 0; i < st->field_count; ++i) {
         uint64_t fs = 0, fa = 0;
         if (!mir_type_abi_sa(mod, st->fields[i].type, &fs, &fa, 0)) return 0;
-        off = align_up(off, fa);
+        uint64_t eff_a = st->is_packed ? 1u : fa;
+        off = align_up(off, eff_a);
+        if (off > UINT32_MAX || fs > UINT64_MAX - off) return 0;
         out->field_offsets[i] = (uint32_t)off;
         off += fs;
         data_bytes += fs;
-        if (fa > max_a) max_a = fa;
+        if (eff_a > max_a) max_a = eff_a;
     }
-    out->align = max_a;
-    out->total_size = align_up(off, max_a);
+    out->align = st->is_packed ? (st->align_bytes ? (uint64_t)st->align_bytes : 1u) : max_a;
+    out->total_size = align_up(off, out->align);
     out->pad_bytes = out->total_size >= data_bytes ? (out->total_size - data_bytes) : 0;
     return 1;
 }

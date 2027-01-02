@@ -5,7 +5,10 @@
 
 
 const char *norm_sym(const char *s) {
-    return (s && s[0] == '_' && s[1] != '_') ? s + 1 : s;
+    if (!s) return s;
+    if (s[0] == '_' && s[1] == '_' && s[2] == '_' && !strncmp(s + 3, "wky_", 4))
+        return s + 1;
+    return (s[0] == '_' && s[1] != '_') ? s + 1 : s;
 }
 
 const char *strip_proven_sym(const char *s) {
@@ -34,7 +37,11 @@ int is_trap_callee(const char *sym) {
     return !strcmp(n, "abort") || !strcmp(n, "wky_trap") ||
            !strcmp(n, "__builtin_trap") || !strcmp(n, "__stack_chk_fail") ||
            !strcmp(n, "___stack_chk_fail") || !strcmp(n, "exit") ||
-           !strcmp(n, "_exit");
+           !strcmp(n, "_exit") || !strcmp(n, "_Exit") || !strcmp(n, "quick_exit") ||
+           !strcmp(n, "__assert_rtn") || !strcmp(n, "__assert_fail") ||
+           !strcmp(n, "_Unwind_Resume") || !strcmp(n, "longjmp") ||
+           !strcmp(n, "siglongjmp") || !strcmp(n, "pthread_exit") ||
+           !strcmp(n, "panic") || !strcmp(n, "wky_panic");
 }
 
 /* Compiler-synthesized helper calls that break constant-time or require auditing. */
@@ -174,10 +181,12 @@ const char *parse_reloc_target(Arena *arena, const char *line) {
 }
 
 int parse_sym_header(const char *line, uint64_t *addr_out, char *out, size_t cap) {
-    /* Matches llvm-objdump headers: `0000000000000000 <_foo>:` or `<_foo>:` */
+    /* Matches llvm-objdump symbol headers: `0000000000000000 <_foo>:` (ignore local `LBB*:` labels). */
     const char *lt = strchr(line, '<');
     const char *gt = lt ? strchr(lt + 1, '>') : NULL;
     if (!lt || !gt || gt[1] != ':') return 0;
+    if (lt[1] == 'L' && lt + 2 < gt && (lt[2] == 'B' || lt[2] == '.')) return 0;
+    if (lt[1] == '.' && lt + 2 < gt && lt[2] == 'L') return 0;
     if (addr_out) {
         *addr_out = 0;
         const char *p = line;
@@ -213,14 +222,18 @@ int parse_insn_line_ex(char *line, uint64_t *addr_out,
         *addr_out = strtoull(line, NULL, 16);
     char *p = colon + 1;
     while (*p && isspace((unsigned char)*p)) p++;
-    /* Skip raw hex encoding bytes (e.g. "a9be7bfd" or "48 83 ec 20"). */
+    /* Skip raw hex encoding bytes (e.g. "a9be7bfd" or "48 83 ec 20").
+     * Never misclassify all-alpha mnemonics like `fadd` as 4-hex-digit bytes. */
     while (*p) {
         char *s = p;
-        while (*p && isxdigit((unsigned char)*p)) p++;
+        int has_digit = 0;
+        while (*p && isxdigit((unsigned char)*p)) {
+            if (isdigit((unsigned char)*p)) has_digit = 1;
+            p++;
+        }
         size_t len = (size_t)(p - s);
-        if ((len == 2 || len == 8 || len == 4) && (*p == ' ' || *p == '\t')) {
+        if ((len == 2 || len == 8 || (len == 4 && has_digit)) && (*p == ' ' || *p == '\t')) {
             while (*p && isspace((unsigned char)*p)) p++;
-            /* Keep skipping only if next token is also 2-hex-digit byte or tabs follow */
             if (len == 8) break;
             continue;
         }
@@ -580,7 +593,7 @@ void classify_x86_regs_and_stack(const char *mnem, const char *ops, AsmInsn *ai)
             ai->slot_key1 = sk;
             int is_zero_imm = (src[0] == '$' && strtoull(src + 1, NULL, 0) == 0ULL &&
                                isdigit((unsigned char)src[1]));
-            if ((!strncmp(mnem, "mov", 3)) && is_zero_imm) {
+            if ((!strcmp(mnem, "mov") || !strcmp(mnem, "movq")) && is_zero_imm) {
                 ai->is_stack_zero = 1;
             } else {
                 ai->is_stack_write = 1;

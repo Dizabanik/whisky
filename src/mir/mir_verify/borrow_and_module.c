@@ -436,7 +436,9 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
     if (!m || !fn || fn->is_extern || !fn->local_count || !fn->block_count) return;
     int any_cb = (fn->ret_type && fn->ret_type->kind == MIR_TY_CALLBACK && fn->ret_type->has_effect_bound);
     for (uint32_t i = 0; !any_cb && i < fn->local_count; ++i)
-        if (fn->locals[i].type && fn->locals[i].type->kind == MIR_TY_CALLBACK) any_cb = 1;
+        if (fn->locals[i].type &&
+            (fn->locals[i].type->kind == MIR_TY_CALLBACK || fn->locals[i].type->kind == MIR_TY_BOX_LAMBDA))
+            any_cb = 1;
     if (!any_cb) {
         for (uint32_t bi = 0; !any_cb && bi < fn->block_count; ++bi) {
             const MirBlock *blk = &fn->blocks[bi];
@@ -466,7 +468,9 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
                          ? fn->locals[i].type->effect_bound : WKY_EFF_ALL;
         }
     }
-    for (int pass = 0; pass < 8; ++pass) {
+    uint32_t max_passes = (lc > 0x0FFFFFFFu) ? 0xFFFFFFFFu : (lc * 12u + 16u);
+    uint32_t pass = 0;
+    for (pass = 0; pass < max_passes; ++pass) {
         int changed = 0;
         for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
             const MirBlock *blk = &fn->blocks[bi];
@@ -480,10 +484,28 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
                         if (callee) orig[in->dst_local] = callee;
                         changed = 1;
                     }
+                } else if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->dst_local < lc) {
+                    const MirFunc *target_fn = NULL;
+                    if (in->int_imm == 0 && in->aux_name) {
+                        target_fn = mir_find_func(m, in->aux_name);
+                    } else if (in->has_src_path) {
+                        const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
+                        if (st && st->kind == MIR_TY_STRUCT) {
+                            const MirStruct *ls = mir_find_struct(m, st->name);
+                            if (ls && ls->lambda_call_fn) target_fn = mir_find_func(m, ls->lambda_call_fn);
+                        }
+                    }
+                    uint32_t ce = target_fn ? mir_func_effect_mask(m, target_fn) : WKY_EFF_ALL;
+                    if ((ce & ~eff[in->dst_local]) != 0 || (target_fn && !orig[in->dst_local])) {
+                        eff[in->dst_local] |= ce;
+                        if (target_fn) orig[in->dst_local] = target_fn;
+                        changed = 1;
+                    }
                 } else if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD) &&
                            in->dst_local < lc && in->has_src_path &&
                            fn->locals[in->dst_local].type &&
-                           fn->locals[in->dst_local].type->kind == MIR_TY_CALLBACK) {
+                           (fn->locals[in->dst_local].type->kind == MIR_TY_CALLBACK ||
+                            fn->locals[in->dst_local].type->kind == MIR_TY_BOX_LAMBDA)) {
                     uint32_t se = WKY_EFF_ALL;
                     const MirFunc *so = NULL;
                     if (in->src_path.proj_count == 0 && in->src_path.root_local < lc) {
@@ -491,7 +513,8 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
                         so = orig[in->src_path.root_local];
                     } else {
                         const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
-                        if (st && st->kind == MIR_TY_CALLBACK && st->has_effect_bound)
+                        if (st && (st->kind == MIR_TY_CALLBACK || st->kind == MIR_TY_BOX_LAMBDA) &&
+                            st->has_effect_bound)
                             se = st->effect_bound;
                     }
                     int grew = (se & ~eff[in->dst_local]) != 0;
@@ -504,7 +527,8 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
                            in->has_dst_path && in->dst_path.proj_count == 0 &&
                            in->dst_path.root_local < lc && in->has_src_path &&
                            fn->locals[in->dst_path.root_local].type &&
-                           fn->locals[in->dst_path.root_local].type->kind == MIR_TY_CALLBACK) {
+                           (fn->locals[in->dst_path.root_local].type->kind == MIR_TY_CALLBACK ||
+                            fn->locals[in->dst_path.root_local].type->kind == MIR_TY_BOX_LAMBDA)) {
                     uint32_t dl = in->dst_path.root_local;
                     uint32_t se = WKY_EFF_ALL;
                     const MirFunc *so = NULL;
@@ -513,7 +537,8 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
                         so = orig[in->src_path.root_local];
                     } else {
                         const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
-                        if (st && st->kind == MIR_TY_CALLBACK && st->has_effect_bound)
+                        if (st && (st->kind == MIR_TY_CALLBACK || st->kind == MIR_TY_BOX_LAMBDA) &&
+                            st->has_effect_bound)
                             se = st->effect_bound;
                     }
                     int grew = (se & ~eff[dl]) != 0;
@@ -526,6 +551,9 @@ static void check_callback_effect_bounds(const MirModule *m, const MirFunc *fn,
             }
         }
         if (!changed) break;
+    }
+    if (pass == max_passes) {
+        for (uint32_t i = 0; i < lc; ++i) eff[i] = WKY_EFF_ALL;
     }
 
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
@@ -1049,7 +1077,7 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
             }
             if (in->op == MIR_OP_LOAD && in->has_src_path) {
                 const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
-                if (st && st->kind == MIR_TY_ATOMIC) {
+                if (st && (st->kind == MIR_TY_ATOMIC || mir_type_contains_atomic(m, st))) {
                     mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                                  "non-atomic read of atomic<T> is forbidden",
                                  "use `.load([memory_order])`");
@@ -1058,19 +1086,24 @@ static int check_structure(const MirModule *m, const MirFunc *fn, MirDiagList *d
                                  "cannot copy an owning value; use move to transfer ownership", NULL);
                 }
             }
-            if (in->op == MIR_OP_COPY && in->has_src_path) {
+            if ((in->op == MIR_OP_COPY || in->op == MIR_OP_SLICE_COPY) && in->has_src_path) {
                 const MirType *st = mir_resolve_path_type(m, fn, &in->src_path);
-                if (st && st->kind == MIR_TY_ATOMIC) {
+                if (st && (st->kind == MIR_TY_ATOMIC || mir_type_contains_atomic(m, st))) {
                     mir_diag_add(diags, MIR_ERR_OWNERSHIP, in->line, fn->name,
                                  "atomic<T> is non-copyable; borrow it by shared reference or move it explicitly", NULL);
                 }
             }
-            if (in->op == MIR_OP_STORE && in->has_dst_path) {
+            if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT || in->op == MIR_OP_GLOBAL_STORE) &&
+                in->has_dst_path) {
                 const MirType *dt = mir_resolve_path_type(m, fn, &in->dst_path);
-                if (dt && dt->kind == MIR_TY_ATOMIC) {
-                    int is_init = (in->int_imm == 1 &&
+                if (dt && (dt->kind == MIR_TY_ATOMIC ||
+                           (in->op == MIR_OP_GLOBAL_STORE && mir_type_contains_atomic(m, dt)))) {
+                    const MirType *st = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                    int is_init = (in->op == MIR_OP_STORE &&
                                    in->dst_path.root_local < fn->local_count &&
-                                   fn->locals[in->dst_path.root_local].is_temp);
+                                   fn->locals[in->dst_path.root_local].is_temp &&
+                                   ((in->int_imm == 1 && in->dst_path.proj_count == 0) ||
+                                    (st && mir_types_equal(dt, st))));
                     if (!is_init) {
                         mir_diag_add(diags, MIR_ERR_HYGIENE, in->line, fn->name,
                                      "non-atomic write to atomic<T> is forbidden",

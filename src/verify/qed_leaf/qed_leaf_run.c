@@ -46,8 +46,28 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
     }
 
     /* 2. Pre-run Challenge.lean Digest Lock Check. */
+    char ch_mod_outer[256] = "";
+    int ch_has_holes = 0;
+    int cand_imports_ch = 0;
+    if (cfg->challenge_module && *cfg->challenge_module)
+        snprintf(ch_mod_outer, sizeof(ch_mod_outer), "%s", cfg->challenge_module);
+    else if (cfg->challenge_path && has_suffix(cfg->challenge_path, ".lean"))
+        derive_mod_from_path(cfg->challenge_path, ch_mod_outer, sizeof(ch_mod_outer));
     if (cfg->challenge_path) {
         char *ch_raw = read_file(cfg->challenge_path);
+        if (has_suffix(cfg->challenge_path, ".lean")) {
+            char *ch_clean = strip_lean_comments_and_strings(ch_raw);
+            if (ch_clean) {
+                if (contains_word(ch_clean, "axiom") ||
+                    contains_word(ch_clean, "sorry") ||
+                    contains_word(ch_clean, "sorryAx") ||
+                    contains_word(ch_clean, "admit"))
+                    ch_has_holes = 1;
+                free(ch_clean);
+            } else {
+                ch_has_holes = 1;
+            }
+        }
         const char *hdr = strstr(ch_raw, "ChallengeSHA256:");
         if (hdr) {
             hdr += 16;
@@ -61,8 +81,18 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             char declared[65];
             memcpy(declared, hdr, 64);
             declared[64] = '\0';
-            /* Hash the body following the header blank line to match lean_export.c. */
-            const char *body = strstr(ch_raw, "namespace Whisky.Challenge");
+            /* Anchor on line-start `namespace Whisky.Challenge`, never inside a comment. */
+            const char *body = NULL;
+            for (const char *bp = ch_raw; *bp; ) {
+                while (*bp == ' ' || *bp == '\t') bp++;
+                if (strncmp(bp, "namespace Whisky.Challenge", 26) == 0 &&
+                    (bp[26] == '\0' || isspace((unsigned char)bp[26]))) {
+                    body = bp;
+                    break;
+                }
+                while (*bp && *bp != '\n') bp++;
+                if (*bp == '\n') bp++;
+            }
             if (!body) {
                 free(ch_raw);
                 snprintf(err_buf, err_cap, "QED_LEAF: malformed Challenge.lean (missing namespace Whisky.Challenge)");
@@ -185,10 +215,9 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 return WKY_QED_COMPILED_EXEC_VIOLATION;
             }
         }
-        /* Extra strict L0 prefilter checks (runs BEFORE `lean` elaboration to prevent
-         * build-time code execution via `import Lean` / `elab` / `macro` / `IO`, while
-         * L1/L2 also audit the elaborated `.olean` environment across transitive imports). */
-        if (cfg->tier == WKY_TIER_L0) {
+        /* Extra strict prefilter checks run at ALL tiers (L0/L1/L2) BEFORE `lean`
+         * elaboration to prevent build-time code execution via `import Lean`/`Lake`/`elab`/`macro`/`IO`. */
+        if (1) {
             if (strstr(clean, "+native") != NULL) {
                 rep.logical_violations++;
                 snprintf(err_buf, err_cap,
@@ -274,6 +303,24 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 }
             }
         }
+        if (ch_mod_outer[0]) {
+            size_t ml = strlen(ch_mod_outer);
+            for (const char *p = clean; *p; ) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (strncmp(p, "import", 6) == 0 &&
+                    (p[6] == ' ' || p[6] == '\t' || p[6] == '\n' || p[6] == '\r')) {
+                    const char *q = p + 6;
+                    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                    if (strncmp(q, ch_mod_outer, ml) == 0 &&
+                        (q[ml] == '\0' || isspace((unsigned char)q[ml]))) {
+                        cand_imports_ch = 1;
+                        break;
+                    }
+                }
+                while (*p && *p != '\n') p++;
+                if (*p == '\n') p++;
+            }
+        }
         free(clean);
     }
 
@@ -299,6 +346,15 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
     int has_sandbox = 0;
     char eff_lp[6144] = "";
     char derived_cand_mod[256] = "";
+    /* Only skip `--compare` when no explicit challenge module was requested, the
+     * challenge `.lean` contains zero axiom/sorry holes (pure `def ..._spec_ok` spec
+     * compiled fresh read-only inside our sandbox), and the candidate imports it
+     * (since `con-leche --compare` rejects solutions whose closure imports the challenge). */
+    int use_compare = 0;
+    if (cfg->challenge_module && *cfg->challenge_module)
+        use_compare = 1;
+    else if (ch_mod_outer[0] && (ch_has_holes || !cand_imports_ch))
+        use_compare = 1;
     const char *eff_cand_mod = cfg->candidate_module;
     const char *eff_lp_ptr = cfg->lean_search_path;
 
@@ -496,9 +552,9 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             if (use_olean) {
                 argv[ac++] = "--olean";
                 argv[ac++] = sp_arg;
-                if (cfg->challenge_module) {
+                if (use_compare && ch_mod_outer[0]) {
                     argv[ac++] = "--compare";
-                    argv[ac++] = (char *)cfg->challenge_module;
+                    argv[ac++] = ch_mod_outer;
                 }
                 argv[ac++] = (char *)eff_cand_mod;
             } else {
@@ -510,7 +566,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             }
             argv[ac] = NULL;
             rep.con_leche_status = run_checker_cmd(argv, cout, sizeof(cout));
-            if (rep.con_leche_status != 0 || !strstr(cout, "accepted")) {
+            if (rep.con_leche_status != 0 || !contains_word(cout, "accepted")) {
                 if (has_sandbox) rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "con-leche FAILED: %.240s", cout);
                 attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
@@ -526,9 +582,9 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             if (use_olean) {
                 argv[ac++] = "--olean";
                 argv[ac++] = sp_arg;
-                if (cfg->challenge_module) {
+                if (use_compare && ch_mod_outer[0]) {
                     argv[ac++] = "--compare";
-                    argv[ac++] = (char *)cfg->challenge_module;
+                    argv[ac++] = ch_mod_outer;
                 }
                 argv[ac++] = (char *)eff_cand_mod;
             } else {
@@ -540,7 +596,7 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
             }
             argv[ac] = NULL;
             rep.con_ron_status = run_checker_cmd(argv, cout, sizeof(cout));
-            if (rep.con_ron_status != 0 || !strstr(cout, "accepted")) {
+            if (rep.con_ron_status != 0 || !contains_word(cout, "accepted")) {
                 if (has_sandbox) rm_rf_dir(sandbox_dir);
                 snprintf(err_buf, err_cap, "con-ron FAILED: %.240s", cout);
                 attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);
@@ -570,16 +626,12 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 ag_cand = cfg->candidate_path;
                 ag_chal = cfg->challenge_path;
             } else if (use_olean && has_sandbox && tool_exists("leanexport")) {
-                const char *cone_const = getenv("WKY_CON_AGUA_CONST");
+                /* Do NOT honor WKY_CON_AGUA_CONST: ambient env vars must not narrow the checked cone. */
                 snprintf(nd_cand, sizeof(nd_cand), "%s/cand.ndjson", sandbox_dir);
-                char *ex_argv[6];
+                char *ex_argv[4];
                 int ec = 0;
                 ex_argv[ec++] = "leanexport";
                 ex_argv[ec++] = (char *)eff_cand_mod;
-                if (cone_const && *cone_const) {
-                    ex_argv[ec++] = "--";
-                    ex_argv[ec++] = (char *)cone_const;
-                }
                 ex_argv[ec] = NULL;
                 if (run_cmd_stdout_to_file_env(ex_argv, eff_lp_ptr, nd_cand, cout, sizeof(cout)) != 0) {
                     rm_rf_dir(sandbox_dir);
@@ -589,15 +641,11 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                     return WKY_QED_CHECKER_REJECTED;
                 }
                 ag_cand = nd_cand;
-                if (cfg->challenge_module) {
+                if (use_compare && ch_mod_outer[0]) {
                     snprintf(nd_chal, sizeof(nd_chal), "%s/chal.ndjson", sandbox_dir);
                     ec = 0;
                     ex_argv[ec++] = "leanexport";
-                    ex_argv[ec++] = (char *)cfg->challenge_module;
-                    if (cone_const && *cone_const) {
-                        ex_argv[ec++] = "--";
-                        ex_argv[ec++] = (char *)cone_const;
-                    }
+                    ex_argv[ec++] = ch_mod_outer;
                     ex_argv[ec] = NULL;
                     if (run_cmd_stdout_to_file_env(ex_argv, eff_lp_ptr, nd_chal, cout, sizeof(cout)) != 0) {
                         rm_rf_dir(sandbox_dir);
@@ -622,7 +670,8 @@ WkyQedStatus wky_qed_leaf_run(Arena *arena,
                 argv[ac++] = (char *)ag_cand;
                 argv[ac] = NULL;
                 rep.con_agua_status = run_checker_cmd(argv, cout, sizeof(cout));
-                if (rep.con_agua_status != 0 || !strstr(cout, "accept")) {
+                if (rep.con_agua_status != 0 ||
+                    !(contains_word(cout, "accept") || contains_word(cout, "accepted"))) {
                     if (has_sandbox) rm_rf_dir(sandbox_dir);
                     snprintf(err_buf, err_cap, "con-agua FAILED: %.240s", cout);
                     attach_wky_provenance(cfg, cout, &rep, err_buf, err_cap);

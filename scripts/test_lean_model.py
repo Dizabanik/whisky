@@ -837,6 +837,54 @@ pub fn i32 main() {
         got_st = [ln.strip() for ln in rsr.stdout.splitlines() if ln.strip()]
         assert got_st == exp_st, f"stride differential mismatch:\ngot={got_st}\nexp={exp_st}"
 
+        # Phase 1 Lean model regressions: keyword sanitization, nested diamond post-dominator,
+        # Lake import ban in wky_lean_env_audit.lean, and symlink rejection in cache dir.
+        p1_src = td / "p1_lm.wky"
+        p1_src.write_text("""
+pub fn i32 kw_and_diamond(i32 match_v, i32 a, i32 b) {
+    i32 r = 0;
+    if (a > 0) {
+        if (b > 0) { r = match_v +% 1; } else { r = match_v +% 2; }
+    } else {
+        r = match_v +% 3;
+    }
+    return r;
+}
+""")
+        p1_mdl = td / "P1Model.lean"
+        p1_prf = td / "P1Proof.lean"
+        p1_prf.write_text("""
+namespace Whisky.Model.P1Proofs
+open Whisky.Model
+theorem t_d1 : kw_and_diamond 10 1 1 = .ok 11 := by rfl
+theorem t_d2 : kw_and_diamond 10 1 0 = .ok 12 := by rfl
+theorem t_d3 : kw_and_diamond 10 0 9 = .ok 13 := by rfl
+end Whisky.Model.P1Proofs
+""")
+        rp1 = run([
+            still, "--check",
+            "--emit-lean-model", str(p1_mdl),
+            "--verify-lean-model", str(p1_prf),
+            "--lean-model-cache", str(cache_dir),
+            str(p1_src),
+        ])
+        assert rp1.returncode == 0, f"p1 lean model failed:\n{rp1.stderr}\n{rp1.stdout}"
+
+        if have_lean:
+            audit_script = Path(__file__).resolve().parent / "wky_lean_env_audit.lean"
+            lake_mod = td / "UsesLake.lean"
+            lake_mod.write_text("import Lake\ndef x : Nat := 1\n")
+            lean_bin = shutil.which("lean")
+            sys_lp = run([lean_bin, "--print-libdir"]).stdout.strip()
+            env_l = dict(os.environ)
+            env_l["LEAN_PATH"] = f"{td}:{sys_lp}"
+            rc_lk = subprocess.run([lean_bin, f"--root={td}", "UsesLake.lean", "-o", "UsesLake.olean"],
+                                   cwd=td, env=env_l, text=True, capture_output=True)
+            if rc_lk.returncode == 0:
+                ra_lk = subprocess.run([lean_bin, "--run", str(audit_script), "UsesLake"],
+                                       env=env_l, text=True, capture_output=True)
+                assert ra_lk.returncode != 0 and "AUDIT_COMPILED_FAIL" in ra_lk.stderr, (ra_lk.stdout, ra_lk.stderr)
+
     print("PASS: test_lean_model.py")
 
 

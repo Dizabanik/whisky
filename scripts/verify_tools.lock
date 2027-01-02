@@ -66,7 +66,7 @@ main_c_sha256 = "41254aadb5622fc83d43c9a709a1a26f2751408faae147fc2f1505207dcd182
 
 [whisky-gates]
 lean_env_audit_path = "scripts/wky_lean_env_audit.lean"
-lean_env_audit_sha256 = "af6ca717009c68cf1eb03e83706de30182c3522153d86c09911c6a84848427b7"
+lean_env_audit_sha256 = "2382387c91d07d6e328b67b8e51eb205e7cefd661dc2ef6484ed739848b1c7f1"
 codeowners_path = ".github/CODEOWNERS"
 
 [kama]

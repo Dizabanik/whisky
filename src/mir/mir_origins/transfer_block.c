@@ -457,7 +457,8 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                 uint32_t root = in->dst_path.root_local;
                 const MirLocal *target = &fn->locals[root];
                 if (in->dst_path.proj_count && !target->is_param && target->type &&
-                    (target->type->kind == MIR_TY_VIEW_SLICE || target->type->kind == MIR_TY_STRIDE))
+                    (target->type->kind == MIR_TY_VIEW_SLICE || target->type->kind == MIR_TY_STRIDE ||
+                     target->type->kind == MIR_TY_VIEW_REF))
                     check_pure_edit(arena, fn, env, root, in->line, diags);
                 check_not_suspended(fn, env, in->dst_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
                 check_lock_conflict_ex(fn, env, la, &in->dst_path, 1,
@@ -620,7 +621,9 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                             }
                         }
                     }
-                    check_lock_conflict(fn, env, la, &in->dst_path, 1, vec_id, in->line, in->col, diags);
+                    check_lock_conflict(fn, env, la, &in->dst_path, 1,
+                                        in->dst_path.proj_count == 0 ? vec_id : MIR_NO_LOCAL,
+                                        in->line, in->col, diags);
                 }
                 /* TWO-SLOT PROPAGATION: elem_os flows into BOTH vec_id AND any root borrowed mutably by vec_id! */
                 propagate_elem_origin(arena, env, vec_id, &elem_os);
@@ -631,7 +634,9 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             if (in->has_dst_path && emit_diags) {
                 uint32_t root = in->dst_path.root_local;
                 check_not_suspended(fn, env, root, MIR_NO_LOCAL, in->line, in->col, diags);
-                check_lock_conflict(fn, env, la, &in->dst_path, 1, root, in->line, in->col, diags);
+                check_lock_conflict(fn, env, la, &in->dst_path, 1,
+                                    in->dst_path.proj_count == 0 ? root : MIR_NO_LOCAL,
+                                    in->line, in->col, diags);
             }
             if (in->dst_local != MIR_NO_LOCAL) {
                 mir_origin_set_init(&env->ref_origin[in->dst_local]);
@@ -643,7 +648,9 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
             /* Conservative: popping does NOT shrink elem_origin. */
             if (in->has_src_path && emit_diags) {
                 check_not_suspended(fn, env, in->src_path.root_local, MIR_NO_LOCAL, in->line, in->col, diags);
-                check_lock_conflict(fn, env, la, &in->src_path, 1, in->src_path.root_local, in->line, in->col, diags);
+                check_lock_conflict(fn, env, la, &in->src_path, 1,
+                                    in->src_path.proj_count == 0 ? in->src_path.root_local : MIR_NO_LOCAL,
+                                    in->line, in->col, diags);
             }
             if (in->dst_local != MIR_NO_LOCAL && in->has_src_path) {
                 mir_origin_set_init(&env->ref_origin[in->dst_local]);
@@ -750,6 +757,39 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                                                in->line, in->col, diags);
                     } else {
                         check_lock_conflict(fn, env, la, &ai->path, 0, MIR_NO_LOCAL, in->line, in->col, diags);
+                    }
+                    /* Simultaneous call-argument aliasing check (catches last-use holders not in live_after,
+                     * such as `return f(mut x);` where `f` captures `mut x`). */
+                    if (ai->mode == MIR_MODE_MUT || ai->mode == MIR_MODE_OUT || ai->mode == MIR_MODE_TAKE) {
+                        if (in->op == MIR_OP_BOX_LAMBDA_CALL && in->has_src_path) {
+                            MirOriginSet fn_os;
+                            collect_combined_origins(arena, env, in->src_path.root_local, &fn_os);
+                            for (uint32_t k = 0; k < fn_os.count; ++k) {
+                                if (!fn_os.items[k].is_alloc_origin &&
+                                    paths_syntactically_overlap(&fn_os.items[k].path, &ai->path)) {
+                                    mir_diag_add(diags, MIR_ERR_ORIGIN_LOCK, in->line, fn->name,
+                                                 "mutable/moved call argument aliases closure's captured origin",
+                                                 "do not pass a variable to a closure that captures it");
+                                    break;
+                                }
+                            }
+                        }
+                        for (uint32_t j = 0; j < in->arg_count; ++j) {
+                            if (i == j) continue;
+                            uint32_t jl = in->args[j].path.root_local;
+                            if (jl == ai->path.root_local) continue;
+                            MirOriginSet j_os;
+                            collect_combined_origins(arena, env, jl, &j_os);
+                            for (uint32_t k = 0; k < j_os.count; ++k) {
+                                if (!j_os.items[k].is_alloc_origin &&
+                                    paths_syntactically_overlap(&j_os.items[k].path, &ai->path)) {
+                                    mir_diag_add(diags, MIR_ERR_ORIGIN_LOCK, in->line, fn->name,
+                                                 "mutable/moved call argument aliases another argument's borrowed/captured origin",
+                                                 "avoid passing an exclusively accessed binding alongside a borrow or closure holding it");
+                                    break;
+                                }
+                            }
+                        }
                     }
                     /* Callback capture closure: check against active `mut`/`out` args
                      * AND their borrowed root origins! */
@@ -1077,6 +1117,12 @@ void transfer_origin_block(Arena *arena, const MirModule *m, const MirFunc *fn,
                         mir_diag_add(diags, MIR_ERR_EXCLUSIVITY, in->line, fn->name,
                                      "cannot pass shared<T>/atomic_shared<T> as `mut` to spawned task",
                                      "pass immutable atomic_shared<T> by value or take");
+                    } else if (at && !mir_type_is_send(m, at) &&
+                               at->kind != MIR_TY_VIEW_REF && at->kind != MIR_TY_VIEW_SLICE &&
+                               at->kind != MIR_TY_STRIDE) {
+                        mir_diag_add(diags, MIR_ERR_SEND_ORIGIN, in->line, fn->name,
+                                     "cannot pass non-Send type as `mut`/`out` to spawned task",
+                                     "use sendable types (or pass views scoped strictly inside the task block)");
                     }
                 }
             }

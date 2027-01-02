@@ -827,7 +827,9 @@ static void dx_walk_definedness(Arena *arena, const DxNode *n,
                                 DxDefinedOb **arr, uint32_t *cnt, uint32_t *cap) {
     if (!n) return;
     if (n->kind == DX_FORALL || n->kind == DX_EXISTS) {
-        /* Definedness of quantifier bodies is collected under the real range guard. */
+        /* Walk quantifier range bounds; body definedness requires quantified guard. */
+        if (n->cond) dx_walk_definedness(arena, n->cond, var_prefix, substs, subst_count, guard, arr, cnt, cap);
+        if (n->lhs) dx_walk_definedness(arena, n->lhs, var_prefix, substs, subst_count, guard, arr, cnt, cap);
         return;
     }
     if (n->kind == DX_ITE) {

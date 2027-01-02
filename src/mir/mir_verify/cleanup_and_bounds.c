@@ -670,11 +670,22 @@ int mir_func_has_trapping_alloc(const MirModule *m, const MirFunc *fn) {
 /* Transitive check for mutable module-global access (forbidden in @secret). */
 static int has_global_access_dfs_ex(const MirModule *m, const MirFunc *fn, int mutable_only, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
+    if (m) {
+        for (const MirStruct *s = m->structs; s; s = s->next)
+            if (s->destructor && mir_func_may_drop_struct(m, fn, s) &&
+                has_global_access_dfs_ex(m, s->destructor, mutable_only, visited))
+                return 1;
+    }
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_GLOBAL_STORE) return 1;
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                if (!ct || !ct->has_effect_bound || (ct->effect_bound & WKY_EFF_GLOBAL))
+                    return 1;
+            }
             if (in->has_dst_path && in->dst_path.root_local < fn->local_count &&
                 fn->locals[in->dst_path.root_local].is_global &&
                 (!mutable_only || !fn->locals[in->dst_path.root_local].is_const))
@@ -737,12 +748,23 @@ int mir_func_has_mutable_global_access(const MirModule *m, const MirFunc *fn) {
 /* Transitive check for thread_send (MIR_OP_SEND) — forbidden in @secret functions! */
 static int has_thread_send_dfs(const MirModule *m, const MirFunc *fn, TaintVisited *visited) {
     if (!fn || !taint_visited_add(visited, fn)) return 0;
+    if (m) {
+        for (const MirStruct *s = m->structs; s; s = s->next)
+            if (s->destructor && mir_func_may_drop_struct(m, fn, s) &&
+                has_thread_send_dfs(m, s->destructor, visited))
+                return 1;
+    }
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
             const MirInst *in = &blk->insts[ii];
             if (in->op == MIR_OP_SEND || in->op == MIR_OP_TASK_SPAWN ||
                 in->op == MIR_OP_TASK_SCOPE_BEGIN || in->op == MIR_OP_CHAN_RECV) return 1;
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                const MirType *ct = in->has_src_path ? mir_resolve_path_type(m, fn, &in->src_path) : NULL;
+                if (!ct || !ct->has_effect_bound || (ct->effect_bound & WKY_EFF_SYNC))
+                    return 1;
+            }
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *callee = mir_find_func(m, in->callee_name);
                 if (callee && has_thread_send_dfs(m, callee, visited)) return 1;

@@ -22,6 +22,7 @@ typedef struct {
     int carcara_invoked;
     int carcara_passed;
     const char *first_bad_rule;
+    char proof_sha256[65];
 } WkyAletheReport;
 
 /* Check strict zero-TRUST Alethe proof text.

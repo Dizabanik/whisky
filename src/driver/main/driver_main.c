@@ -60,6 +60,7 @@ int main(int argc, char **argv) {
 	int reinstate_checks = 0;
 	int migrate_contracts = 0;
 	int vir_check = 0;
+	int vir_only = 0;
 	int vir_math_int = 0;
 	int vc_cache_enable = 1;
 	const char *vc_cache_dir = NULL;
@@ -221,6 +222,9 @@ int main(int argc, char **argv) {
             migrate_contracts = 1;
         } else if (strcmp(argv[i], "--vir-check") == 0) {
             vir_check = 1;
+        } else if (strcmp(argv[i], "--vir-only") == 0) {
+            vir_check = 1;
+            vir_only = 1;
         } else if (strcmp(argv[i], "--vir-math-int") == 0) {
             vir_math_int = 1;
         } else if (strcmp(argv[i], "--no-vc-cache") == 0) {
@@ -761,6 +765,7 @@ int main(int argc, char **argv) {
 	WkyContractCacheStats last_cstats = {0};
 	int conc_checked = 0;
 	int asm_checked = 0;
+	uint64_t asm_worst_stack = 0;
 	mir->forbid_entry_traps = forbid_entry_traps;
 	mir->sanitize_thread = sanitize_thread;
 	mir->today_iso = today_iso;
@@ -920,7 +925,7 @@ int main(int argc, char **argv) {
 	                             mir_module_has_contract_annotations(mir));
 	if (strict_cert && (emit_mir_ir || emit_mir_obj))
 		auto_verify_contracts = 1;
-	if (verify_contracts || strict_cert || auto_verify_contracts || explain_contracts) {
+	if (!vir_only && (verify_contracts || strict_cert || auto_verify_contracts || explain_contracts)) {
 		WkyContractCacheOpts copts = {
 			.enable_cache = vc_cache_enable,
 			.cache_dir = vc_cache_dir
@@ -974,7 +979,14 @@ int main(int argc, char **argv) {
 			if (fn->name && strcmp(fn->name, "__wky_globals_init") == 0) continue;
 			VirFunc vf = {0};
 			char verr[1024] = "";
-			(void)dx_compile_func_contracts(&a, mir, fn, vmode == VIR_ARITH_MATH_INT, verr, sizeof(verr));
+			if (!dx_compile_func_contracts(&a, mir, fn, vmode == VIR_ARITH_MATH_INT, verr, sizeof(verr))) {
+				fn->evidence.vir_cpc = WKY_PROP_FAILED;
+				fprintf(stderr, "still: vir contract compile FAILED: %s\n", verr);
+				if (verify_inventory) wky_verify_print_inventory(stdout, mir, json_diagnostics);
+				free(expanded);
+				arena_free(&a);
+				return 1;
+			}
 			if (!vir_verify_func_strict(&a, mir, fn, vmode, cpc_sig_path, &vf, verr, sizeof(verr))) {
 				for (MirFunc *rf = mir->funcs; rf; rf = rf->next) {
 					rf->depth_bound_proved = 0;
@@ -1232,6 +1244,7 @@ int main(int argc, char **argv) {
 					mf->evidence.asm_gate = checked ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
 				}
 				asm_checked = 1;
+				asm_worst_stack = rep.worst_stack_bytes;
 			}
 			LLVMDisposeModule(lmod);
 			LLVMContextDispose(lctx);
@@ -1254,6 +1267,7 @@ int main(int argc, char **argv) {
 				.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
 				.concurrency_checked = conc_checked,
 				.asm_gate_checked = asm_checked,
+				.asm_worst_stack_bytes = asm_worst_stack,
 			};
 			char rm_sha[65] = "", rm_err[1024] = "";
 			WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));
@@ -1488,6 +1502,7 @@ int main(int argc, char **argv) {
 			mf->evidence.asm_gate = checked ? WKY_PROP_VERIFIED : WKY_PROP_NOT_APPLICABLE;
 		}
 		asm_checked = 1;
+		asm_worst_stack = rep.worst_stack_bytes;
 	}
 
 	if (emit_deps) {
@@ -1520,6 +1535,7 @@ int main(int argc, char **argv) {
 				.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
 				.concurrency_checked = conc_checked,
 				.asm_gate_checked = asm_checked,
+				.asm_worst_stack_bytes = asm_worst_stack,
 			};
 			char rm_sha[65] = "", rm_err[1024] = "";
 			WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));
@@ -1672,6 +1688,7 @@ int main(int argc, char **argv) {
 			.cache_enabled = (vc_cache_enable && !strict_cert && !release_mode),
 			.concurrency_checked = conc_checked,
 			.asm_gate_checked = asm_checked,
+			.asm_worst_stack_bytes = asm_worst_stack,
 		};
 		char rm_sha[65] = "", rm_err[1024] = "";
 		WkyReleaseStatus rst = wky_release_enforce_and_emit(&a, mir, &ropts, rm_sha, rm_err, sizeof(rm_err));

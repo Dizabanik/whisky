@@ -203,12 +203,17 @@ WkyContractStatus wky_verify_module_contracts_ex(Arena *arena,
             !fn->ensures_ok_expr && !fn->ensures_err_expr && !fn->assurance.is_no_abort &&
             !fn->assurance.is_boundary && !fn->assurance.is_total && !fn->decreases_expr) {
             if (eff_total && !fn->assurance.is_partial) {
-                /* Candidate DAG helpers contain no loops/recursion; verify all callees are total. */
+                /* Verify every callee (incl. externs, unresolved, unsupported, @partial) is total. */
                 int callees_tot = 1;
                 for (uint32_t ei = 0; ei < cg.adj_cnt[fi]; ++ei) {
                     int cv = cg.adj[fi][ei];
-                    if (cv >= 0 && (uint32_t)cv < cg.nf && cg.fns[cv]->evidence.total == WKY_PROP_FAILED)
+                    if (cv < 0 || (uint32_t)cv >= cg.nf ||
+                        cg.fns[cv]->is_extern ||
+                        cg.fns[cv]->assurance.is_partial ||
+                        cg.fns[cv]->evidence.total != WKY_PROP_VERIFIED) {
                         callees_tot = 0;
+                        break;
+                    }
                 }
                 if (callees_tot) fn->evidence.total = WKY_PROP_VERIFIED;
             }

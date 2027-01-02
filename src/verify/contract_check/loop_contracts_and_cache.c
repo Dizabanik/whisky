@@ -208,7 +208,7 @@ static int try_classify_canonical_for(const MirFunc *fn, NaturalLoop *lp,
         }
     }
     if (hi_written_in_body) {
-        int hi_is_hdr_const = (hi_slice_src == hi_local);
+        int hi_is_hdr_const = 0;
         for (uint32_t ii = 0; ii < hb->inst_count && !hi_is_hdr_const; ++ii) {
             if (hb->insts[ii].op == MIR_OP_CONST_INT && hb->insts[ii].dst_local == hi_local) {
                 hi_is_hdr_const = 1;
@@ -688,13 +688,14 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
     uint32_t fn_taint = mir_func_taint_mask(mod, fn);
     uint32_t fn_eff = mir_func_effect_mask(mod, fn);
     fprintf(f,
-            "wky_vc_key v5\nchecker_ver=%u\nedition=%s\nabi=%s\nmode=%s\nsolver=%s\n"
-            "draft=%d\nverify_all=%d\nstrict_cert=%d\nforbid_entry_traps=%d\n"
+            "wky_vc_key v6\nchecker_ver=%u\nedition=%s\nabi=%s\nmode=%s\nsolver=%s\n"
+            "draft=%d\nverify_all=%d\nstrict_cert=%d\nrelease=%d\nlean_fb=%d\nforbid_entry_traps=%d\n"
             "pkg=%s\nis_spec_pkg=%d\nis_proof_only=%d\n"
             "eff_no_abort=%d\neff_total=%d\nin_rec=%d\nbounds_mode=%d\n"
             "fn_taint=0x%x\nfn_eff=0x%x\ncpc_sig=%s\ncpc_tree=%s\n",
             WKY_MIR_CHECKER_VERSION, WKY_SEMANTIC_EDITION, vc_host_abi_id(mod),
             mode_s, solver_s, is_draft, mod->verify_all ? 1 : 0, mod->strict_cert ? 1 : 0,
+            mod->release_mode ? 1 : 0, (int)mod->lean_fallback_mode,
             mod->forbid_entry_traps ? 1 : 0,
             mod->package_name ? mod->package_name : "",
             mod->is_spec_package ? 1 : 0, mod->is_proof_only ? 1 : 0,
@@ -741,6 +742,8 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
         if (cf) {
             char *csig = mir_print_func_sig(arena, cf);
             fputs(csig, f);
+            if (cf->proof_digest[0])
+                fprintf(f, "callee_digest=%s\n", cf->proof_digest);
             if (cf->inferred_summary && cf->inferred_summary->verified_under_req) {
                 fprintf(f, "inferred_req=%s\ninferred_ens=%s\n",
                         cf->inferred_summary->inferred_req ? cf->inferred_summary->inferred_req : "",
@@ -818,7 +821,20 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
         const MirStruct *s = mir_find_struct(mod, structs.items[k]);
         if (s) fputs(mir_print_struct(arena, s), f);
     }
-    /* Include refinement type predicates referenced by this function or its callees. */
+    /* Include module globals and enums so changes to global consts or enum tags invalidate cache. */
+    fprintf(f, "---GLOBALS---\n");
+    for (const MirGlobal *g = mod->globals; g; g = g->next) {
+        fprintf(f, "g %s const=%d ty=%d\n",
+                g->name ? g->name : "", g->is_const ? 1 : 0, g->type ? (int)g->type->kind : -1);
+    }
+    fprintf(f, "---ENUMS---\n");
+    for (const MirEnum *e = mod->enums; e; e = e->next) {
+        fprintf(f, "e %s vc=%u", e->name ? e->name : "", e->variant_count);
+        for (uint32_t vi = 0; vi < e->variant_count; ++vi)
+            fprintf(f, " %s:%u", e->variants[vi].name ? e->variants[vi].name : "", e->variants[vi].payload_count);
+        fputc('\n', f);
+    }
+    /* Include refinement type predicates referenced by this function, its structs, or its callees. */
     fprintf(f, "---REFINEMENTS---\n");
     for (const MirRefinement *rf = mod->refinements; rf; rf = rf->next) {
         int used = (fn->ret_refinement && !strcmp(fn->ret_refinement, rf->name));
@@ -831,7 +847,9 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
             for (uint32_t pi = 0; pi < cf->param_count && !used; ++pi)
                 if (cf->params[pi].refinement_name && !strcmp(cf->params[pi].refinement_name, rf->name)) used = 1;
         }
-        if (used) fprintf(f, "ref %s %s\n", rf->name, rf->pred_expr);
+        if (used)
+            fprintf(f, "ref %s base=%d %s\n",
+                    rf->name, rf->base_type ? (int)rf->base_type->kind : -1, rf->pred_expr);
     }
 
     strvec_free(&callees);

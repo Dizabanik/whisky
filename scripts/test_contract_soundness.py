@@ -1357,7 +1357,7 @@ fn void h(mut []i32 w) { if (w.len > 0) { w[0] = 1000000; } }
     r_c = run_still(td, "havoc_cache.wky", src_cached, ["--verify-all", f"--vc-cache-dir={cache_dir}"])
     assert r_c.returncode != 0, (r_c.stdout, r_c.stderr)
     mir_h = (Path(__file__).resolve().parent.parent / "include" / "still" / "mir.h").read_text()
-    assert "#define WKY_MIR_CHECKER_VERSION 42u" in mir_h
+    assert "#define WKY_MIR_CHECKER_VERSION 43u" in mir_h
 
     # min/max on possibly empty slice rejected under @no_abort, accepted when len > 0
     for op in ("min", "max"):
@@ -3098,6 +3098,133 @@ pub fn i32 bad_mul64(u64 x, u64 y) requires x == 1 && y == 0
     print("  [ok] Phase 0 soundness & gate regressions (L1-L7, B1, CC-C6, DX-C10)")
 
 
+def test_phase1_and_phase2_regressions(td: Path):
+    # CC-H2: skipped conditional helper calling an @extern / @partial callee is not credited VERIFIED.
+    r = run_still(td, "p1_cch2.wky", """
+@partial
+fn i32 may_diverge(i32 x) { while (x > 0) { x = x - 1; } return x; }
+fn i32 helper(i32 x) requires x >= 0 { return may_diverge(x); }
+@total
+@no_abort
+pub fn i32 caller(i32 x) requires x >= 0 { return helper(x); }
+""", ["--verify-all", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # CC-H3: @destroy helper with unchecked implicit drop site retains its trap/guard (no unsound elision).
+    r = run_still(td, "p1_cch3.wky", """
+unique struct Guarded { i32 v; }
+impl Guarded {
+    @destroy
+    @no_abort
+    fn void finish(self*) { i32 z = 10 / self.v; (void)z; }
+}
+pub fn i32 main() {
+    Guarded g = Guarded{v: 0};
+    return g.v;
+}
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # CC-M13: loop mutating hi_local inside body must fail closed as canonical counted loop.
+    r = run_still(td, "p1_ccm13.wky", """
+@no_abort
+pub fn i32 bad_hi(mut []i32 s, u64 n) requires s.len >= 4 {
+    for (u64 i = 0; i < n; i += 1) {
+        n = 0;
+        if (i < s.len) { s[i] = 1; }
+    }
+    return s[0];
+}
+""", ["--verify-all", "--no-vc-cache", "--check"])
+    assert r.returncode != 0, (r.stdout, r.stderr)
+
+    # CC-H1: VC cache must invalidate when a global initializer or refinement base changes.
+    cdir = td / "p1_vc_cache"
+    g1 = "const u64 G = 10;\n@no_abort\npub fn u64 f() ensures result == 10 { return G; }\n"
+    g2 = "const u64 G = 11;\n@no_abort\npub fn u64 f() ensures result == 10 { return G; }\n"
+    assert run_still(td, "p1_cch1_a.wky", g1, ["--verify-all", f"--vc-cache-dir={cdir}", "--check"]).returncode == 0
+    r_g2 = run_still(td, "p1_cch1_a.wky", g2, ["--verify-all", f"--vc-cache-dir={cdir}", "--check"])
+    assert r_g2.returncode != 0, (r_g2.stdout, r_g2.stderr)
+
+    # REL-C1: release manifest policy with quoted '#' and measured stack > max_stack_bytes fails closed.
+    repo_root = Path(__file__).resolve().parent.parent
+    env_cpc = dict(os.environ)
+    extra_bins = [
+        str(repo_root / "third_party" / "cvc5-bin" / "cvc5-macOS-arm64-static" / "bin"),
+        str(repo_root / "third_party" / "cvc5-bin" / "cvc5-Linux-x86_64-static" / "bin"),
+        str(repo_root / "third_party" / "ethos-bin"),
+    ]
+    env_cpc["PATH"] = os.pathsep.join([p for p in extra_bins if Path(p).is_dir()] + [env_cpc.get("PATH", "")])
+    cpc_sig = repo_root / "third_party" / "cvc5" / "proofs" / "eo" / "cpc" / "Cpc.eo"
+    if cpc_sig.is_file():
+        env_cpc["WKY_ETHOS_CPC_SIG"] = str(cpc_sig)
+    if shutil.which("cvc5", path=env_cpc["PATH"]) and shutil.which("ethos", path=env_cpc["PATH"]) and cpc_sig.is_file():
+        pol = td / "p1_policy.toml"
+        pol.write_text('max_stack_bytes = 256\nallow_trusted_extern = false\nowner = "team #1"\n')
+        big_stk = td / "p1_big_stk.wky"
+        big_stk.write_text(
+            "@no_abort\npub fn u64 use_big(u64 idx) {\n"
+            "    if (idx >= 256) { return 0; }\n"
+            "    [256]u64 big = {0};\n"
+            "    big[idx] = idx;\n"
+            "    return big[idx];\n"
+            "}\n"
+            "@no_abort\npub fn i32 main() { return (i32)(use_big(5) & 127); }\n"
+        )
+        r_stk = subprocess.run([STILL, "--release", "-O0", "--release-policy", str(pol), "-o", str(td / "p1_big_stk"), str(big_stk)],
+                               env=env_cpc, capture_output=True, text=True)
+        assert r_stk.returncode != 0 and "measured=" in r_stk.stderr and "exceeds policy budget 256" in r_stk.stderr, (r_stk.returncode, r_stk.stdout, r_stk.stderr)
+
+    # MIR-H1: BOX_LAMBDA_CALL self-alias and atomic store on uninitialized/moved slot rejected.
+    r_al = run_still(td, "p1_mir_alias.wky", """
+pub fn i32 main() {
+    i32 x = 5;
+    auto f = [mut x](mut i32 y) -> i32 { x = x + 1; y = y + 2; return x + y; };
+    return f(mut x);
+}
+""", ["--check"])
+    assert r_al.returncode != 0, (r_al.stdout, r_al.stderr)
+
+    r_al_box = run_still(td, "p1_mir_alias_box.wky", """
+pub fn i32 main() {
+    i32 x = 5;
+    box_lambda<i32(mut i32)> mut f = [mut x](mut i32 y) -> i32 { x = x + 1; y = y + 2; return x + y; };
+    i32 r = f(mut x);
+    return r + f(mut x);
+}
+""", ["--check"])
+    assert r_al_box.returncode != 0, (r_al_box.stdout, r_al_box.stderr)
+
+    r_at = run_still(td, "p1_mir_at_uninit.wky", """
+pub fn void bad(take atomic<u64> a) {
+    atomic<u64> b = move(a);
+    a.store(1);
+    (void)b;
+}
+""", ["--check"])
+    assert r_at.returncode != 0, (r_at.stdout, r_at.stderr)
+
+    # MIR-M3: mismatched symbolic tensor dimensions must fail verification.
+    r_td = run_still(td, "p1_mir_tdim.wky", """
+import torch;
+pub fn tensor[A, C] bad_mm(tensor[A, B] x, tensor[D, C] y) {
+    return x @ y;
+}
+""", ["--check"])
+    assert r_td.returncode != 0, (r_td.stdout, r_td.stderr)
+
+    # DX-H10: division by zero inside quantifier range bound must fail definedness check.
+    r_dxq = run_still(td, "p1_dx_qdef.wky", """
+@no_abort
+pub fn i32 bad_q([]i32 s, i32 x)
+    requires forall(i in 0..(1 / x)) s[0] >= 0
+{ return 0; }
+""", ["--verify-contracts", "--no-vc-cache", "--check"])
+    assert r_dxq.returncode != 0, (r_dxq.stdout, r_dxq.stderr)
+
+    print("  [ok] Phase 1 & 2 regressions (CC-H1/H2/H3/M13, REL-C1, MIR-H1/M3, DX-H10)")
+
+
 def main():
     print("Running contract soundness & completeness test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-soundness-") as d:
@@ -3125,6 +3252,7 @@ def main():
         test_wave12_15_verification_gaps(td)
         test_wave16_19_verification_expansion(td)
         test_phase0_soundness_and_gates(td)
+        test_phase1_and_phase2_regressions(td)
     print("All contract soundness & completeness tests PASSED!")
 
 

@@ -38,12 +38,13 @@ FnLockSummary *find_summary(FnLockSummary *arr, uint32_t n, const char *name) {
 
 static int is_direct_blocking_extern(const MirFunc *ce, const char *name) {
     if (!name) return 0;
-    if (!strcmp(name, "wky_mutex_lock") || !strcmp(name, "wky_mutex_lock_pair") ||
-        !strcmp(name, "wky_mutex_wait") || !strcmp(name, "wky_mutex_unlock") ||
+    if (!strcmp(name, "wky_mutex_unlock") ||
         !strcmp(name, "wky_mutex_unlock_pair") || !strcmp(name, "wky_mutex_notify_all") ||
-        !strcmp(name, "wky_shard_lock") || !strcmp(name, "wky_shard_unlock"))
+        !strcmp(name, "wky_shard_unlock"))
         return 0;
-    if (!strcmp(name, "wky_chan_recv") || !strcmp(name, "wky_chan_send") ||
+    if (!strcmp(name, "wky_mutex_lock") || !strcmp(name, "wky_mutex_lock_pair") ||
+        !strcmp(name, "wky_mutex_wait") || !strcmp(name, "wky_shard_lock") ||
+        !strcmp(name, "wky_chan_recv") || !strcmp(name, "wky_chan_send") ||
         !strncmp(name, "wky_atomic_wait", 15) ||
         !strcmp(name, "wky_rt_lock_acquire") ||
         !strcmp(name, "wky_rt_lock_acquire_checked") ||
@@ -314,6 +315,7 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
         uint32_t line;
         uint32_t spawn_bb;
         uint32_t spawn_ii;
+        uint32_t arg_idx;
     } TaskArgAccess;
     uint32_t max_ta = 128u;
     uint32_t bc = fn->block_count;
@@ -378,11 +380,12 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                                  fn->name, in->line, (unsigned long long)mask);
                         return WKY_CONC_DEADLOCK_ORDER;
                     }
-                    if (in->op == MIR_OP_CALL_INDIRECT) {
+                    if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
                         rep->err_line = in->line; rep->err_col = in->col;
                         snprintf(err_buf, err_cap,
-                                 "concurrency: '%s' (line %u) invokes indirect callback while holding lock(s) (reentry/deadlock risk)",
-                                 fn->name, in->line);
+                                 "concurrency: '%s' (line %u) invokes %s while holding lock(s) (reentry/deadlock risk)",
+                                 fn->name, in->line,
+                                 in->op == MIR_OP_BOX_LAMBDA_CALL ? "box_lambda" : "indirect callback");
                         return WKY_CONC_DEADLOCK_ORDER;
                     }
                     if (in->op == MIR_OP_CALL && in->callee_name) {
@@ -489,18 +492,24 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                                          fn->locals[rl].name ? fn->locals[rl].name : "?");
                                 return WKY_CONC_LINEARIZABLE_VIOLATION;
                             }
-                            if (at && !mir_type_is_shareable(mod, at) && mir_type_contains_atomic(mod, at)) {
-                                rep->err_line = in->line; rep->err_col = in->col;
-                                snprintf(err_buf, err_cap,
-                                         "concurrency: '%s' (line %u) shares `%s` containing non-Shareable field across parallel/tasks sibling",
-                                         fn->name, in->line,
-                                         fn->locals[rl].name ? fn->locals[rl].name : "?");
-                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            if (at && !mir_type_is_shareable(mod, at)) {
+                                int ro_view_ok = ((at->kind == MIR_TY_VIEW_SLICE || at->kind == MIR_TY_VIEW_REF) &&
+                                                  at->access == MIR_ORIGIN_READ &&
+                                                  at->inner && mir_type_is_shareable(mod, at->inner));
+                                if (!ro_view_ok) {
+                                    rep->err_line = in->line; rep->err_col = in->col;
+                                    snprintf(err_buf, err_cap,
+                                             "concurrency: '%s' (line %u) shares non-Shareable `%s` across parallel/tasks sibling (use atomic<T> or atomic_shared<T>)",
+                                             fn->name, in->line,
+                                             fn->locals[rl].name ? fn->locals[rl].name : "?");
+                                    return WKY_CONC_LINEARIZABLE_VIOLATION;
+                                }
                             }
                         }
                         for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
                             if (ta_buf[ti].scope_lvl != sc_depth) continue;
-                            if (ta_buf[ti].spawn_bb == bi && ta_buf[ti].spawn_ii == ii) continue;
+                            if (ta_buf[ti].spawn_bb == bi && ta_buf[ti].spawn_ii == ii &&
+                                ta_buf[ti].arg_idx == ai) continue;
                             if ((is_w || ta_buf[ti].is_write) &&
                                 mir_paths_may_overlap(&in->args[ai].path, &ta_buf[ti].path, NULL)) {
                                 rep->err_line = in->line; rep->err_col = in->col;
@@ -527,7 +536,8 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                             .scope_lvl = sc_depth,
                             .line = in->line,
                             .spawn_bb = bi,
-                            .spawn_ii = ii
+                            .spawn_ii = ii,
+                            .arg_idx = ai
                         };
                     }
                 } else if (sc_depth > 0 && ta_cnt > 0 &&
@@ -537,7 +547,9 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                            in->op != MIR_OP_ASSUME) {
                     /* Parent thread may not conflict with any active child task borrow before join! */
                     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
-                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE) &&
+                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                         in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_SLICE_FILL ||
+                         in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_SORT) &&
                         in->has_dst_path) {
                         for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
                             if (mir_paths_may_overlap(&in->dst_path, &ta_buf[ti].path, NULL)) {
@@ -553,7 +565,31 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                             }
                         }
                     }
-                    if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
+                    if (in->op == MIR_OP_VEC_POP && in->has_src_path) {
+                        for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
+                            if (mir_paths_may_overlap(&in->src_path, &ta_buf[ti].path, NULL)) {
+                                rep->err_line = in->line; rep->err_col = in->col;
+                                rep->sec_line = ta_buf[ti].line;
+                                rep->sec_msg = "borrowed by active task spawned here";
+                                snprintf(err_buf, err_cap,
+                                         "concurrency: '%s' (line %u) pops `%s` while borrowed by an active task before scope join",
+                                         fn->name, in->line,
+                                         in->src_path.root_local < lc && fn->locals[in->src_path.root_local].name
+                                             ? fn->locals[in->src_path.root_local].name : "?");
+                                return WKY_CONC_LINEARIZABLE_VIOLATION;
+                            }
+                        }
+                    }
+                    if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
+                        in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                        if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                            rep->err_line = in->line; rep->err_col = in->col;
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: '%s' (line %u) invokes unverified %s while an active task holds a borrow before scope join",
+                                     fn->name, in->line,
+                                     in->op == MIR_OP_BOX_LAMBDA_CALL ? "box_lambda" : "indirect callback");
+                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        }
                         for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                             int is_w = (in->args[ai].mode == MIR_MODE_MUT || in->args[ai].mode == MIR_MODE_OUT);
                             for (uint32_t ti = 0; ti < ta_cnt; ++ti) {
@@ -605,7 +641,9 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                         return WKY_CONC_LINEARIZABLE_VIOLATION;
                     }
                     if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
-                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE) &&
+                         in->op == MIR_OP_VEC_PUSH || in->op == MIR_OP_VEC_RESERVE ||
+                         in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_SLICE_FILL ||
+                         in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_SORT) &&
                         in->has_dst_path && in->dst_path.root_local < lc &&
                         is_shared[in->dst_path.root_local]) {
                         snprintf(err_buf, err_cap,
@@ -628,7 +666,15 @@ WkyConcStatus check_func_locks_and_lin(Arena *arena, const MirModule *mod, const
                                  fn->locals[rl].name);
                         return WKY_CONC_LINEARIZABLE_VIOLATION;
                     }
-                    if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT) {
+                    if (in->op == MIR_OP_CALL || in->op == MIR_OP_CALL_INDIRECT ||
+                        in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                        if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL) {
+                            snprintf(err_buf, err_cap,
+                                     "concurrency: @linearizable(%s) '%s' (line %u) invokes unverified %s outside a held lock",
+                                     fn->assurance.linearizable_state, fn->name, in->line,
+                                     in->op == MIR_OP_BOX_LAMBDA_CALL ? "box_lambda" : "indirect callback");
+                            return WKY_CONC_LINEARIZABLE_VIOLATION;
+                        }
                         for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                             uint32_t rl = in->args[ai].path.root_local;
                             if (rl < lc && is_shared[rl]) {
@@ -875,7 +921,7 @@ WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
                                    const MirFunc *fn, WkyConcReport *rep,
                                    char *err_buf, size_t err_cap) {
     if (!fn || fn->is_extern || !fn->block_count) return WKY_CONC_OK;
-    int has_any_relaxed = 0, has_any_atomic = 0;
+    int has_any_relaxed = 0;
     for (uint32_t bi = 0; bi < fn->block_count; ++bi) {
         const MirBlock *blk = &fn->blocks[bi];
         for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
@@ -883,7 +929,6 @@ WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
             if (op == MIR_OP_ATOMIC_LOAD || op == MIR_OP_ATOMIC_STORE ||
                 op == MIR_OP_ATOMIC_CAS || op == MIR_OP_ATOMIC_RMW ||
                 op == MIR_OP_ATOMIC_FENCE) {
-                has_any_atomic = 1;
                 if (blk->insts[ii].mem_order == WKY_ORD_RELAXED) has_any_relaxed = 1;
             }
         }
@@ -914,10 +959,10 @@ WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
                         saw_sync_near = 1;
                     } else if (in->op == MIR_OP_LINEARIZE) {
                         saw_lin = 1;
-                        if (lock_d == 0 && !saw_sync_near && !has_any_atomic) {
+                        if (lock_d == 0 && !saw_sync_near) {
                             rep->err_line = in->line; rep->err_col = in->col;
                             snprintf(err_buf, err_cap,
-                                     "concurrency: @linearizable(%s) '%s' (line %u) places linearize() without any atomic operation or held lock",
+                                     "concurrency: @linearizable(%s) '%s' (line %u) places linearize() without any preceding atomic operation or held lock",
                                      sn, fn->name, in->line);
                             return WKY_CONC_LINEARIZABLE_VIOLATION;
                         }
@@ -949,7 +994,9 @@ WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
         if (is_dtor && pi == 0) continue;
         if (p->mode == MIR_MODE_MUT &&
             (p->type->kind == MIR_TY_VIEW_SLICE || p->type->kind == MIR_TY_VIEW_REF ||
-             p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT)) {
+             p->type->kind == MIR_TY_ARRAY || p->type->kind == MIR_TY_STRUCT ||
+             p->type->kind == MIR_TY_RAW_PTR || p->type->kind == MIR_TY_SHARED ||
+             p->type->kind == MIR_TY_VEC)) {
             is_shared_mut[p->local_id] = 1;
             has_shared_mut = 1;
         }
@@ -1021,7 +1068,8 @@ WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
                 }
                 if (in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT ||
                     in->op == MIR_OP_SLICE_FILL || in->op == MIR_OP_SLICE_COPY ||
-                    in->op == MIR_OP_SLICE_SORT || in->op == MIR_OP_GLOBAL_STORE) {
+                    in->op == MIR_OP_SLICE_SORT || in->op == MIR_OP_VEC_PUSH ||
+                    in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_GLOBAL_STORE) {
                     if (!(st & 4u) && in->has_dst_path && in->dst_path.root_local < lc &&
                         is_shared_mut[in->dst_path.root_local]) {
                         st |= 1u;
@@ -1030,10 +1078,11 @@ WkyConcStatus check_happens_before(Arena *arena, const MirModule *mod,
                         st |= 1u;
                     }
                 }
-                if (in->op == MIR_OP_LOAD || in->op == MIR_OP_COPY) {
+                if (in->op == MIR_OP_LOAD || in->op == MIR_OP_COPY ||
+                    in->op == MIR_OP_CHECKED_BINOP || in->op == MIR_OP_CMP) {
                     if (!(st & 4u) && (st & 2u) &&
-                        in->has_src_path && in->src_path.root_local < lc &&
-                        is_shared_mut[in->src_path.root_local]) {
+                        ((in->has_src_path && in->src_path.root_local < lc && is_shared_mut[in->src_path.root_local]) ||
+                         (in->has_src2_path && in->src2_path.root_local < lc && is_shared_mut[in->src2_path.root_local]))) {
                         rep->err_line = in->line; rep->err_col = in->col;
                         snprintf(err_buf, err_cap,
                                  "concurrency: '%s' (line %u) reads shared payload after Relaxed atomic load without Acquire/SeqCst ordering or Acquire fence (ARM64 visibility race)",
@@ -1171,18 +1220,27 @@ void collect_loop_blocks(const MirFunc *fn, uint32_t hdr, uint32_t src, unsigned
  * or plain non-atomic STORE/REINIT (catches both atomic & plain-write spinlock unlocks + races!). */
 int callee_writes_param_any(const MirModule *mod, const MirFunc *fn,
                                    uint32_t param_idx, uint32_t depth) {
-    if (!fn || depth > 32 || param_idx >= fn->param_count) return 0;
+    if (!fn || depth > 32) return 1;
+    if (param_idx >= fn->param_count) return 0;
+    if (fn->is_extern) return 1;
     uint32_t pl = fn->params[param_idx].local_id;
     for (uint32_t b = 0; b < fn->block_count; ++b) {
         for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
             const MirInst *in = &fn->blocks[b].insts[ii];
             if ((in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
-                 in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+                 in->op == MIR_OP_ATOMIC_RMW || in->op == MIR_OP_STORE ||
+                 in->op == MIR_OP_REINIT || in->op == MIR_OP_SLICE_FILL ||
+                 in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_SORT ||
+                 in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_VEC_PUSH) &&
                 in->has_dst_path && in->dst_path.root_local == pl)
+                return 1;
+            if (in->op == MIR_OP_VEC_POP && in->has_src_path && in->src_path.root_local == pl)
+                return 1;
+            if (in->op == MIR_OP_CALL_INDIRECT || in->op == MIR_OP_BOX_LAMBDA_CALL)
                 return 1;
             if (in->op == MIR_OP_CALL && in->callee_name) {
                 const MirFunc *sub = mir_find_func(mod, in->callee_name);
-                if (!sub) continue;
+                if (!sub) return 1;
                 for (uint32_t ai = 0; ai < in->arg_count; ++ai) {
                     if (in->args[ai].path.root_local == pl &&
                         callee_writes_param_any(mod, sub, ai, depth + 1))
@@ -1253,10 +1311,63 @@ WkyConcStatus check_cas_semantic_progress(Arena *arena, const MirFunc *fn,
                              .sort = s, .valid = 1, .has_param = 1, .pure_param = 1 };
     }
     DxSort old_sort = { .kind = DX_SORT_BV, .width = 64, .is_signed = 0 };
-    if (cas_target < lc) conc_bv_sort(fn->locals[cas_target].type, &old_sort);
+    if (cas_target < lc && fn->locals[cas_target].type) {
+        const MirType *ct = fn->locals[cas_target].type;
+        if (ct->kind == MIR_TY_ATOMIC && ct->inner) ct = ct->inner;
+        conc_bv_sort(ct, &old_sort);
+    }
     fprintf(df, "(declare-const v_cas_old ");
     dx_emit_sort(df, old_sort);
     fputs(")\n", df);
+
+    /* When the loop CAS refreshes `expected` on failure (`cas_has_expected_out`),
+     * seed `st[]` from pre-loop atomic loads of `cas_target`. */
+    const MirInst *cas_inst = &fn->blocks[cas_bb].insts[cas_ii];
+    if (cas_inst->cas_has_expected_out) {
+        for (int pass = 0; pass < 3; ++pass) {
+            for (uint32_t b = 0; b < bc; ++b) {
+                if (in_loop[b]) continue;
+                const MirBlock *blk = &fn->blocks[b];
+                for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {
+                    const MirInst *in = &blk->insts[ii];
+                    if (in->op == MIR_OP_ATOMIC_LOAD && in->dst_local < lc &&
+                        in->has_src_path && in->src_path.root_local == cas_target) {
+                        DxSort ds;
+                        if (conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
+                            ConcSym base = { .sym = "v_cas_old", .sort = old_sort, .valid = 1 };
+                            st[in->dst_local] = (ConcSym){
+                                .sym = conc_coerce_bv(arena, &base, ds),
+                                .sort = ds, .valid = 1, .has_param = 0, .pure_param = 1
+                            };
+                        }
+                    } else if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD ||
+                                in->op == MIR_OP_CAST) && in->dst_local < lc && in->has_src_path &&
+                               in->src_path.root_local < lc && st[in->src_path.root_local].valid) {
+                        DxSort ds;
+                        if (conc_bv_sort(fn->locals[in->dst_local].type, &ds)) {
+                            ConcSym sv = st[in->src_path.root_local];
+                            st[in->dst_local] = (ConcSym){
+                                .sym = conc_coerce_bv(arena, &sv, ds),
+                                .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
+                            };
+                        }
+                    } else if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+                               in->has_dst_path && in->has_src_path &&
+                               in->dst_path.root_local < lc && in->src_path.root_local < lc &&
+                               st[in->src_path.root_local].valid) {
+                        DxSort ds;
+                        if (conc_bv_sort(fn->locals[in->dst_path.root_local].type, &ds)) {
+                            ConcSym sv = st[in->src_path.root_local];
+                            st[in->dst_path.root_local] = (ConcSym){
+                                .sym = conc_coerce_bv(arena, &sv, ds),
+                                .sort = ds, .valid = 1, .has_param = sv.has_param, .pure_param = sv.pure_param
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /* Walk loop blocks in BFS order from hdr (skipping back-edges to hdr) up to cas_bb. */
     uint32_t *order = arena_alloc(arena, sizeof(*order) * bc);
@@ -1421,7 +1532,10 @@ WkyConcStatus check_cas_semantic_progress(Arena *arena, const MirFunc *fn,
     if (!found || !exp_v.valid || !des_v.valid ||
         exp_v.sort.kind != DX_SORT_BV || des_v.sort.kind != DX_SORT_BV) {
         free(decls);
-        return WKY_CONC_OK;
+        snprintf(err_buf, err_cap,
+                 "concurrency: @progress(lock_free) '%s' CAS expected/desired values are not symbolically analyzable (fail-closed)",
+                 fn->name);
+        return WKY_CONC_LOCK_FREE_VIOLATION;
     }
 
     DxSort cs = exp_v.sort;

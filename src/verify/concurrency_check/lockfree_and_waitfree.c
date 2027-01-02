@@ -143,16 +143,26 @@ static int is_vyukov_seq_publish_store(const MirFunc *fn, const MirInst *in,
     if (in->mem_order != WKY_ORD_RELEASE && in->mem_order != WKY_ORD_SEQ_CST) return 0;
     if (!in->has_src_path || in->src_path.root_local >= fn->local_count) return 0;
     uint32_t vl = in->src_path.root_local;
-    /* Must publish `pos + k` (never a constant 0/1 spinlock unlock). */
+    /* Must publish `pos + k` with nonzero constant k (rejects 0/1 spinlock unlock and pos + 0). */
     for (uint32_t b = 0; b < fn->block_count; ++b) {
         for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
             const MirInst *d = &fn->blocks[b].insts[ii];
             if (d->dst_local == vl &&
                 (d->op == MIR_OP_WRAP_BINOP || d->op == MIR_OP_CHECKED_BINOP) &&
-                d->sub_op == MIR_BIN_ADD && d->has_src_path &&
+                d->sub_op == MIR_BIN_ADD && d->has_src_path && d->has_src2_path &&
                 d->src_path.root_local < fn->local_count &&
-                loaded_from[d->src_path.root_local] == cas_target)
-                return 1;
+                loaded_from[d->src_path.root_local] == cas_target) {
+                uint32_t kl = d->src2_path.root_local;
+                int nonzero_k = 0;
+                for (uint32_t bb2 = 0; bb2 < fn->block_count && !nonzero_k; ++bb2) {
+                    for (uint32_t jj = 0; jj < fn->blocks[bb2].inst_count; ++jj) {
+                        const MirInst *ci = &fn->blocks[bb2].insts[jj];
+                        if (ci->dst_local == kl && ci->op == MIR_OP_CONST_INT && ci->int_imm != 0)
+                            nonzero_k = 1;
+                    }
+                }
+                if (nonzero_k) return 1;
+            }
         }
     }
     return 0;
@@ -217,7 +227,6 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
     int saw_atomic_rmw = 0;
     int saw_ordered_atomic = 0;
     int saw_cas_loop = 0;
-    int saw_typed_atomic = 0;
 
     /* 1. Weak-memory ordering check (ARM64 / x86-TSO), target lock-free width, and weak-CAS check. */
     for (uint32_t bi = 0; bi < bc; ++bi) {
@@ -228,7 +237,6 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
             if (in->op == MIR_OP_ATOMIC_LOAD || in->op == MIR_OP_ATOMIC_STORE ||
                 in->op == MIR_OP_ATOMIC_CAS || in->op == MIR_OP_ATOMIC_RMW) {
                 saw_atomic_op = 1;
-                if (in->atomic_from_typed) saw_typed_atomic = 1;
                 if (in->mem_order != WKY_ORD_RELAXED) saw_ordered_atomic = 1;
                 const MirPath *tp = (in->op == MIR_OP_ATOMIC_LOAD) ? (in->has_src_path ? &in->src_path : NULL)
                                                                    : (in->has_dst_path ? &in->dst_path : NULL);
@@ -305,8 +313,8 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                 if ((in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
                     in->has_dst_path && in->dst_path.root_local < fn->local_count &&
                     is_mut_param[in->dst_path.root_local]) {
-                    const MirType *dt = fn->locals[in->dst_path.root_local].type;
-                    if (!(in->dst_path.proj_count > 0 && dt && dt->kind == MIR_TY_STRUCT && saw_typed_atomic)) {
+                    const MirType *dt = mir_resolve_path_type(mod, fn, &in->dst_path);
+                    if (!dt || dt->kind != MIR_TY_ATOMIC) {
                         snprintf(err_buf, err_cap,
                                  "concurrency: @progress(%s) '%s' (line %u) performs non-atomic write to shared `mut` parameter `%s` (data race / disguised unlock rejected)",
                                  prog_lbl, fn->name, in->line,
@@ -318,8 +326,7 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                     in->src_path.root_local < fn->local_count &&
                     is_mut_param[in->src_path.root_local]) {
                     const MirType *st = mir_resolve_path_type(mod, fn, &in->src_path);
-                    const MirType *rt = fn->locals[in->src_path.root_local].type;
-                    if (!st || (st->kind != MIR_TY_ATOMIC && !(rt && rt->kind == MIR_TY_STRUCT && in->src_path.proj_count > 0 && saw_typed_atomic))) {
+                    if (!st || st->kind != MIR_TY_ATOMIC) {
                         snprintf(err_buf, err_cap,
                                  "concurrency: @progress(%s) '%s' (line %u) performs non-atomic read of shared `mut` parameter `%s` (data race rejected)",
                                  prog_lbl, fn->name, in->line,
@@ -354,8 +361,17 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
 
     unsigned char *color = arena_alloc(arena, bc);
     memset(color, 0, bc);
-    uint32_t be_src[64], be_dst[64], be_cnt = 0;
-    cfg_find_back_edges(fn, 0, color, be_src, be_dst, &be_cnt, 64);
+    uint32_t max_be = bc * 2u + 16u;
+    uint32_t *be_src = arena_alloc(arena, sizeof(*be_src) * max_be);
+    uint32_t *be_dst = arena_alloc(arena, sizeof(*be_dst) * max_be);
+    uint32_t be_cnt = 0;
+    cfg_find_back_edges(fn, 0, color, be_src, be_dst, &be_cnt, max_be);
+    if (be_cnt == max_be) {
+        snprintf(err_buf, err_cap,
+                 "concurrency: @progress(%s) '%s' exceeded back-edge analysis capacity (fail-closed)",
+                 prog_lbl, fn->name);
+        return WKY_CONC_LOCK_FREE_VIOLATION;
+    }
 
     if (is_wf && be_cnt > 0) {
         /* Allow statically bounded counted loops in wait_free (no CAS retry!). */
@@ -424,17 +440,21 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                                 }
                             }
                         }
-                        /* Ensure dynamic bound local is never written inside the loop body. */
+                        /* Ensure dynamic bound local is never mutated inside the loop body
+                         * (allow constant/cast-of-constant recomputation right in the loop header). */
                         int bound_written_in_loop = 0;
-                        if (bound_param && !bound_const) {
-                            for (uint32_t b2 = 0; b2 < bc; ++b2) {
-                                if (!in_lp[b2]) continue;
-                                for (uint32_t j2 = 0; j2 < fn->blocks[b2].inst_count; ++j2) {
-                                    const MirInst *k = &fn->blocks[b2].insts[j2];
-                                    if (k->op == MIR_OP_STORE && k->has_dst_path && k->dst_path.root_local == bl)
-                                        bound_written_in_loop = 1;
-                                    if (k->dst_local == bl && k->op != MIR_OP_SLICE_LEN)
-                                        bound_written_in_loop = 1;
+                        for (uint32_t b2 = 0; b2 < bc; ++b2) {
+                            if (!in_lp[b2]) continue;
+                            for (uint32_t j2 = 0; j2 < fn->blocks[b2].inst_count; ++j2) {
+                                const MirInst *k = &fn->blocks[b2].insts[j2];
+                                if ((k->op == MIR_OP_STORE || k->op == MIR_OP_REINIT) &&
+                                    k->has_dst_path && k->dst_path.root_local == bl)
+                                    bound_written_in_loop = 1;
+                                if (k->dst_local == bl && k->op != MIR_OP_SLICE_LEN) {
+                                    if (b2 == be_dst[e] && bound_const &&
+                                        (k->op == MIR_OP_CONST_INT || k->op == MIR_OP_CAST))
+                                        continue;
+                                    bound_written_in_loop = 1;
                                 }
                             }
                         }
@@ -495,7 +515,9 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                                 }
                             }
                         }
-                        if (bound_const && init_const && step_ok && !iv_bad_write) counted_ok = 1;
+                        if (bound_const && !bound_written_in_loop && cmp->sub_op == MIR_CMP_LT &&
+                            init_const && init_nonneg && step_ok && step_is_one && !iv_bad_write)
+                            counted_ok = 1;
                         /* Dynamic immutable parameter/slice-len bound: sound wait-free iff strict `<`,
                          * unit step `+1` (no wraparound even at type MAX), non-negative start, and invariant bound. */
                         if (bound_param && !bound_written_in_loop && cmp->sub_op == MIR_CMP_LT &&
@@ -544,7 +566,11 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
         return WKY_CONC_LOCK_FREE_VIOLATION;
     }
 
-    if (is_wf || is_of) {
+    if (is_wf) {
+        if (any_cas_loop_out) *any_cas_loop_out = 0;
+        return WKY_CONC_OK;
+    }
+    if (is_of && be_cnt == 0) {
         if (any_cas_loop_out) *any_cas_loop_out = 0;
         return WKY_CONC_OK;
     }
@@ -595,7 +621,32 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
 
         uint32_t lc = fn->local_count;
         uint32_t *loaded_from = arena_alloc(arena, sizeof(*loaded_from) * (lc ? lc : 1));
-        for (uint32_t l = 0; l < lc; ++l) loaded_from[l] = MIR_NO_LOCAL;
+        uint32_t *pre_loaded_from = arena_alloc(arena, sizeof(*pre_loaded_from) * (lc ? lc : 1));
+        for (uint32_t l = 0; l < lc; ++l) {
+            loaded_from[l] = MIR_NO_LOCAL;
+            pre_loaded_from[l] = MIR_NO_LOCAL;
+        }
+        /* Track pre-loop atomic loads ONLY for `compare_exchange(..., mut expected, ...)`
+         * where every failed CAS atomically refreshes `expected` from the target. */
+        for (int pass = 0; pass < 3; ++pass) {
+            for (uint32_t b = 0; b < bc; ++b) {
+                if (in_loop[b]) continue;
+                for (uint32_t ii = 0; ii < fn->blocks[b].inst_count; ++ii) {
+                    const MirInst *in = &fn->blocks[b].insts[ii];
+                    if (in->op == MIR_OP_ATOMIC_LOAD && in->dst_local < lc && in->has_src_path) {
+                        pre_loaded_from[in->dst_local] = in->src_path.root_local;
+                    } else if ((in->op == MIR_OP_COPY || in->op == MIR_OP_MOVE || in->op == MIR_OP_LOAD) &&
+                               in->dst_local < lc && in->has_src_path && in->src_path.root_local < lc) {
+                        if (pre_loaded_from[in->src_path.root_local] != MIR_NO_LOCAL)
+                            pre_loaded_from[in->dst_local] = pre_loaded_from[in->src_path.root_local];
+                    } else if (in->op == MIR_OP_STORE && in->has_dst_path && in->has_src_path &&
+                               in->dst_path.root_local < lc && in->src_path.root_local < lc) {
+                        if (pre_loaded_from[in->src_path.root_local] != MIR_NO_LOCAL)
+                            pre_loaded_from[in->dst_path.root_local] = pre_loaded_from[in->src_path.root_local];
+                    }
+                }
+            }
+        }
 
         for (int pass = 0; pass < 3; ++pass) {
             for (uint32_t b = 0; b < bc; ++b) {
@@ -638,6 +689,8 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                     }
                     uint32_t tgt = in->dst_path.root_local;
                     uint32_t exp_src = loaded_from[in->src_path.root_local];
+                    if (exp_src == MIR_NO_LOCAL && in->cas_has_expected_out)
+                        exp_src = pre_loaded_from[in->src_path.root_local];
                     if (exp_src == tgt && !found_valid_cas) {
                         found_valid_cas = 1;
                         cas_bb = b;
@@ -922,13 +975,17 @@ static WkyConcStatus check_nonblocking_body(Arena *arena, const MirModule *mod,
                 const MirInst *in = &fn->blocks[b].insts[ii];
                 if (b == cas_bb && ii == cas_ii) continue;
                 if ((in->op == MIR_OP_ATOMIC_STORE || in->op == MIR_OP_ATOMIC_CAS ||
-                     in->op == MIR_OP_STORE || in->op == MIR_OP_REINIT) &&
+                     in->op == MIR_OP_ATOMIC_RMW || in->op == MIR_OP_STORE ||
+                     in->op == MIR_OP_REINIT || in->op == MIR_OP_SLICE_FILL ||
+                     in->op == MIR_OP_SLICE_COPY || in->op == MIR_OP_SLICE_SORT ||
+                     in->op == MIR_OP_VEC_EDIT || in->op == MIR_OP_VEC_PUSH) &&
                     in->has_dst_path && in->dst_path.root_local == cas_target) {
                     snprintf(err_buf, err_cap,
                              "concurrency: @progress(lock_free) '%s' (line %u) performs secondary %s on CAS target (disguised spinlock unlock rejected)",
                              fn->name, in->line,
                              in->op == MIR_OP_ATOMIC_CAS ? "atomic_cas" :
-                             (in->op == MIR_OP_ATOMIC_STORE ? "atomic_store" : "non-atomic store"));
+                             (in->op == MIR_OP_ATOMIC_RMW ? "atomic_rmw" :
+                             (in->op == MIR_OP_ATOMIC_STORE ? "atomic_store" : "non-atomic store")));
                     return WKY_CONC_LOCK_FREE_VIOLATION;
                 }
                 if (in->op == MIR_OP_CALL && in->callee_name) {

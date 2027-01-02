@@ -51,6 +51,7 @@ VirValidateStatus vir_validate_manifest(const VirObligation *expected,
             return VIR_VAL_STALE_EVIDENCE;
         }
         if (em->kind != ex->kind || em->block_id != ex->block_id || em->inst_idx != ex->inst_idx ||
+            (ex->decl_limit > 0 && em->decl_limit != ex->decl_limit) ||
             em->op != ex->op || em->sub_op != ex->sub_op || em->bit_width != ex->bit_width ||
             em->is_signed != ex->is_signed ||
             strcmp(em->operands_sig ? em->operands_sig : "", ex->operands_sig ? ex->operands_sig : "") != 0) {
@@ -102,7 +103,19 @@ static int vir_has_bv_int_conv(const char *s) {
 }
 
 static int vir_has_quantifier(const char *s) {
-    return s && (strstr(s, "(forall ") || strstr(s, "(exists "));
+    if (!s) return 0;
+    static const char *const kws[2] = { "(forall", "(exists" };
+    for (int ki = 0; ki < 2; ++ki) {
+        size_t kl = 7;
+        const char *p = s;
+        while ((p = strstr(p, kws[ki])) != NULL) {
+            char next = p[kl];
+            if (next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '(')
+                return 1;
+            p += kl;
+        }
+    }
+    return 0;
 }
 
 static const char *vir_select_logic_lim(const VirFunc *vf, uint32_t dlim, const char *extra_pred) {
@@ -112,6 +125,7 @@ static const char *vir_select_logic_lim(const VirFunc *vf, uint32_t dlim, const 
         if (vir_has_bv_int_conv(vf->decls[i]) || vir_has_quantifier(vf->decls[i])) return "ALL";
     if (vf->mode != VIR_ARITH_MATH_INT)
         return vf->uses_arrays ? "QF_ABV" : "QF_BV";
+    if (vf->uses_arrays) return "ALL";
     if (extra_pred && (strstr(extra_pred, "(* ") || strstr(extra_pred, "(div ") || strstr(extra_pred, "(mod ")))
         return "QF_NIA";
     for (uint32_t i = 0; i < n; ++i) {
@@ -203,8 +217,17 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
         VirObligation *ob = &vf.obs[i];
         WkyAletheStatus st = batch[i].status;
         if (st == WKY_ALETHE_OK) {
+            if (!batch[i].report.proof_sha256[0]) {
+                ob->status = VIR_OB_UNKNOWN_UNRESOLVED;
+                snprintf(err_buf, err_cap,
+                         "vir: [invalid_certificate] obligation '%s' missing verified CPC proof digest",
+                         ob->oid);
+                free(batch); free(smts);
+                if (out_vf) *out_vf = vf;
+                return 0;
+            }
             ob->status = VIR_OB_VERIFIED_CPC_ETHOS;
-            still_sha256_hex((const unsigned char *)smts[i], strlen(smts[i]), ob->proof_digest);
+            memcpy(ob->proof_digest, batch[i].report.proof_sha256, 65);
         } else if (st == WKY_ALETHE_SAT) {
             ob->status = VIR_OB_REFUTED;
             snprintf(err_buf, err_cap, "vir: [false_claim] obligation '%s' refuted (abstract sat model): %s", ob->oid, ob->predicate);

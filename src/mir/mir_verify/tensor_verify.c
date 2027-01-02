@@ -28,8 +28,8 @@ static TensorShape shape_from_type(const MirType *t) {
 
 static int dims_compatible(int64_t a, const char *sa, int64_t b, const char *sb) {
     if (a >= 0 && b >= 0) return a == b;
-    (void)sa;
-    (void)sb;
+    if (a < 0 && b < 0 && sa && sb && sa[0] && sb[0])
+        return strcmp(sa, sb) == 0;
     return 1;
 }
 
@@ -76,6 +76,10 @@ static int check_broadcast(const TensorShape *a, const TensorShape *b,
             *bad_axis = io; *ad = da; *bd = db;
             return 0;
         }
+        if (!dims_compatible(da, sa, db, sb)) {
+            *bad_axis = io; *ad = da; *bd = db;
+            return 0;
+        }
         out->dims[io] = da >= 0 ? da : db;
         out->syms[io] = sa ? sa : sb;
     }
@@ -91,11 +95,11 @@ static int check_matmul(const TensorShape *a, const TensorShape *b,
         return 0;
     }
     if (a->rank == 1 && b->rank == 1) {
-        if (a->dims[0] >= 0 && b->dims[0] >= 0 && a->dims[0] != b->dims[0]) {
+        if (!dims_compatible(a->dims[0], a->syms[0], b->dims[0], b->syms[0])) {
             snprintf(msg, msg_cap,
-                     "tensor matmul shape mismatch: [%lld] @ [%lld] (inner dim %lld != %lld)",
-                     (long long)a->dims[0], (long long)b->dims[0],
-                     (long long)a->dims[0], (long long)b->dims[0]);
+                     "tensor matmul shape mismatch: [%s] @ [%s] (inner dimensions do not match)",
+                     (a->syms[0] && a->dims[0] < 0) ? a->syms[0] : "dim",
+                     (b->syms[0] && b->dims[0] < 0) ? b->syms[0] : "dim");
             return 0;
         }
         out->valid = 1;
@@ -104,11 +108,19 @@ static int check_matmul(const TensorShape *a, const TensorShape *b,
     }
     int a1 = (a->rank == 1), b1 = (b->rank == 1);
     int64_t ak = a->dims[a->rank - 1];
+    const char *aks = a->syms[a->rank - 1];
     int64_t bk = b1 ? b->dims[0] : b->dims[b->rank - 2];
+    const char *bks = b1 ? b->syms[0] : b->syms[b->rank - 2];
     if (ak >= 0 && bk >= 0 && ak != bk) {
         snprintf(msg, msg_cap,
                  "tensor matmul shape mismatch: inner dimensions %lld and %lld do not match",
                  (long long)ak, (long long)bk);
+        return 0;
+    }
+    if (!dims_compatible(ak, aks, bk, bks)) {
+        snprintf(msg, msg_cap,
+                 "tensor matmul shape mismatch: symbolic inner dimensions '%s' and '%s' do not match",
+                 aks ? aks : "?", bks ? bks : "?");
         return 0;
     }
     int ab = a1 ? 0 : a->rank - 2;
@@ -120,10 +132,18 @@ static int check_matmul(const TensorShape *a, const TensorShape *b,
         int ia = ab - 1 - i, ib = bb - 1 - i, io = ob - 1 - i;
         int64_t da = ia >= 0 ? a->dims[ia] : 1;
         int64_t db = ib >= 0 ? b->dims[ib] : 1;
+        const char *sa = ia >= 0 ? a->syms[ia] : NULL;
+        const char *sb = ib >= 0 ? b->syms[ib] : NULL;
         if (da >= 0 && db >= 0 && da != 1 && db != 1 && da != db) {
             snprintf(msg, msg_cap,
                      "tensor matmul batch dimension mismatch at axis %d: %lld vs %lld",
                      io, (long long)da, (long long)db);
+            return 0;
+        }
+        if (da != 1 && db != 1 && !dims_compatible(da, sa, db, sb)) {
+            snprintf(msg, msg_cap,
+                     "tensor matmul batch dimension mismatch at axis %d: '%s' vs '%s'",
+                     io, sa ? sa : "?", sb ? sb : "?");
             return 0;
         }
         out->dims[io] = (da == 1) ? db : (db == 1 ? da : (da >= 0 ? da : db));

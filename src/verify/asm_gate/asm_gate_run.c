@@ -1,4 +1,5 @@
 #include "asm_gate_internal.h"
+#include <strings.h>
 
 /* AT&T syntax puts the destination last. A source like 8(%rsp)
  * reads a stack slot without changing the stack pointer. */
@@ -202,7 +203,27 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             if (!strcmp(mnem, "str") || !strcmp(mnem, "stp") || !strcmp(mnem, "stur")) {
                 if (!is_arm64_frame_record_pair(ops) && !is_prologue_cs_save &&
                     parse_arm64_stack_slots(mnem, ops, &ai.slot_key1, &ai.has_slot2, &ai.slot_key2)) {
-                    if (strstr(ops, "xzr") || strstr(ops, "wzr")) {
+                    /* Only treat as zeroing when EVERY stored source register is xzr/wzr;
+                     * `stp x_secret, xzr, [sp, #16]` writes a secret into slot 1! */
+                    int all_zero = 0;
+                    if (!strcmp(mnem, "stp")) {
+                        const char *r1 = ops;
+                        while (*r1 && isspace((unsigned char)*r1)) r1++;
+                        const char *c1 = strchr(r1, ',');
+                        const char *r2 = c1 ? c1 + 1 : NULL;
+                        while (r2 && *r2 && isspace((unsigned char)*r2)) r2++;
+                        int z1 = (!strncmp(r1, "xzr", 3) || !strncmp(r1, "wzr", 3)) &&
+                                 (r1[3] == ',' || isspace((unsigned char)r1[3]));
+                        int z2 = r2 && (!strncmp(r2, "xzr", 3) || !strncmp(r2, "wzr", 3)) &&
+                                 (r2[3] == ',' || isspace((unsigned char)r2[3]));
+                        all_zero = (z1 && z2);
+                    } else {
+                        const char *r1 = ops;
+                        while (*r1 && isspace((unsigned char)*r1)) r1++;
+                        all_zero = (!strncmp(r1, "xzr", 3) || !strncmp(r1, "wzr", 3)) &&
+                                   (r1[3] == ',' || isspace((unsigned char)r1[3]));
+                    }
+                    if (all_zero) {
                         ai.is_stack_zero = 1;
                         cur->has_stack_zero = 1;
                     } else {
@@ -212,9 +233,14 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             }
             classify_arm64_vec(mnem, ops, &ai.vec_def_mask, &ai.vec_zero_mask);
             classify_arm64_gpr(mnem, ops, &ai.gpr_def_mask, &ai.gpr_zero_mask);
+            if ((!strncmp(mnem, "st2", 3) || !strncmp(mnem, "st3", 3) || !strncmp(mnem, "st4", 3)) &&
+                (strstr(ops, "[sp") || strstr(ops, "[x29"))) {
+                ai.is_stack_write = 1;
+            }
             add_func_insn(arena, cur, &ai);
 
-            if (!strcmp(mnem, "brk") || !strcmp(mnem, "udf") || !strcmp(mnem, "hlt")) {
+            if (!strcmp(mnem, "brk") || !strcmp(mnem, "udf") || !strcmp(mnem, "hlt") ||
+                !strcmp(mnem, "hvc") || !strcmp(mnem, "smc") || !strcmp(mnem, "svc")) {
                 cur->has_trap = 1;
                 cur->trap_detail = arena_strdup(arena, mnem);
             } else if (!strcmp(mnem, "sdiv") || !strcmp(mnem, "udiv") ||
@@ -249,9 +275,29 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 const char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
                 if (c2) {
                     uint64_t imm = 0;
-                    if (parse_imm_val(c2 + 1, &imm)) cur->frame_bytes += imm;
-                    else if (!strstr(c2 + 1, "sp")) cur->has_dyn_alloca = 1;
+                    if (parse_imm_val(c2 + 1, &imm)) {
+                        const char *c3 = strchr(c2 + 1, ',');
+                        if (c3) {
+                            while (*c3 == ',' || isspace((unsigned char)*c3)) c3++;
+                            if (!strncasecmp(c3, "lsl", 3)) {
+                                uint64_t sh = 0;
+                                if (parse_imm_val(c3 + 3, &sh) && sh < 64) {
+                                    if (imm > (UINT64_MAX >> sh)) cur->has_dyn_alloca = 1;
+                                    else imm <<= sh;
+                                } else cur->has_dyn_alloca = 1;
+                            } else {
+                                cur->has_dyn_alloca = 1;
+                            }
+                        }
+                        cur->frame_bytes += imm;
+                    } else if (!strstr(c2 + 1, "sp")) cur->has_dyn_alloca = 1;
                 }
+            } else if (!strcmp(mnem, "mov") && !strncmp(ops, "sp,", 3) &&
+                       !strstr(ops + 3, "x29") && !strstr(ops + 3, "fp")) {
+                cur->has_dyn_alloca = 1;
+            } else if (!strcmp(mnem, "msr") && strstr(ops, "DIT") && !strstr(ops, "#1") && !strstr(ops, "#0")) {
+                cur->has_ct_viol = 1;
+                cur->ct_detail = "msr DIT, reg";
             } else if ((!strcmp(mnem, "stp") || !strcmp(mnem, "str")) && strstr(ops, "[sp, #-")) {
                 const char *pos = strstr(ops, "[sp, #-");
                 uint64_t imm = 0;
@@ -302,28 +348,42 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
             if (ai.is_stack_zero) cur->has_stack_zero = 1;
             add_func_insn(arena, cur, &ai);
 
-            if (!strcmp(mnem, "ud2") || !strcmp(mnem, "ud1") ||
-                !strcmp(mnem, "int3") || !strcmp(mnem, "hlt")) {
+            if (!strcmp(mnem, "ud2") || !strcmp(mnem, "ud1") || !strcmp(mnem, "ud0") ||
+                !strcmp(mnem, "int3") || !strcmp(mnem, "int") || !strcmp(mnem, "int1") ||
+                !strcmp(mnem, "icebp") || !strcmp(mnem, "into") ||
+                !strcmp(mnem, "syscall") || !strcmp(mnem, "sysenter") ||
+                !strcmp(mnem, "hlt")) {
                 cur->has_trap = 1;
                 cur->trap_detail = arena_strdup(arena, mnem);
             } else if (!strcmp(mnem, "div") || !strcmp(mnem, "idiv") ||
+                       !strcmp(mnem, "divb") || !strcmp(mnem, "idivb") ||
+                       !strcmp(mnem, "divw") || !strcmp(mnem, "idivw") ||
                        !strcmp(mnem, "divq") || !strcmp(mnem, "idivq") ||
                        !strcmp(mnem, "divl") || !strcmp(mnem, "idivl") ||
                        !strcmp(mnem, "divss") || !strcmp(mnem, "divsd") ||
                        !strcmp(mnem, "divps") || !strcmp(mnem, "divpd") ||
+                       !strcmp(mnem, "fdiv") || !strcmp(mnem, "fsqrt") ||
+                       !strcmp(mnem, "vdivph") || !strcmp(mnem, "vsqrtph") ||
                        !strcmp(mnem, "vdivss") || !strcmp(mnem, "vdivsd") ||
                        !strcmp(mnem, "vdivps") || !strcmp(mnem, "vdivpd") ||
                        !strcmp(mnem, "sqrtss") || !strcmp(mnem, "sqrtsd") ||
                        !strcmp(mnem, "sqrtps") || !strcmp(mnem, "sqrtpd") ||
                        !strcmp(mnem, "vsqrtss") || !strcmp(mnem, "vsqrtsd") ||
                        !strcmp(mnem, "vsqrtps") || !strcmp(mnem, "vsqrtpd") ||
+                       !strcmp(mnem, "bsf") || !strcmp(mnem, "bsr") ||
+                       !strcmp(mnem, "bsfl") || !strcmp(mnem, "bsrl") ||
+                       !strcmp(mnem, "bsfq") || !strcmp(mnem, "bsrq") ||
+                       !strcmp(mnem, "tzcnt") || !strcmp(mnem, "lzcnt") ||
+                       !strcmp(mnem, "popcnt") ||
                        !strncmp(mnem, "rcp", 3) || !strncmp(mnem, "vrcp", 4) ||
                        !strncmp(mnem, "rsqrt", 5) || !strncmp(mnem, "vrsqrt", 6)) {
                 cur->has_ct_viol = 1;
                 cur->ct_detail = arena_strdup(arena, mnem);
-            } else if (!strcmp(mnem, "rep") && (strstr(ops, "movsb") || strstr(ops, "stosb"))) {
+            } else if (!strncmp(mnem, "rep", 3) &&
+                       (strstr(ops, "movs") || strstr(ops, "stos") ||
+                        strstr(ops, "cmps") || strstr(ops, "scas"))) {
                 cur->has_ct_viol = 1;
-                cur->ct_detail = "rep movsb/stosb";
+                cur->ct_detail = "rep string op";
             } else if (!strcmp(mnem, "call") || !strcmp(mnem, "callq") || !strcmp(mnem, "jmp") || !strcmp(mnem, "jmpq")) {
                 if (ops[0] == '*') {
                     cur->has_indirect = 1;
@@ -354,6 +414,20 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                 } else {
                     cur->has_dyn_alloca = 1;
                 }
+            } else if ((!strcmp(mnem, "lea") || !strcmp(mnem, "leaq")) && x86_rsp_destination(ops)) {
+                if (ops[0] == '-') {
+                    uint64_t imm = 0;
+                    if (parse_imm_val(ops, &imm)) cur->frame_bytes += imm;
+                } else if (!strstr(ops, "%rbp")) {
+                    cur->has_dyn_alloca = 1;
+                }
+            } else if ((!strcmp(mnem, "mov") || !strcmp(mnem, "movq")) && x86_rsp_destination(ops) &&
+                       !strstr(ops, "%rbp")) {
+                cur->has_dyn_alloca = 1;
+            } else if ((!strcmp(mnem, "and") || !strcmp(mnem, "andq")) && x86_rsp_destination(ops) &&
+                       ops[0] == '$' && ops[1] == '-') {
+                uint64_t align = 0;
+                if (parse_imm_val(ops, &align) && align <= 4096) cur->frame_bytes += align;
             } else if (!strcmp(mnem, "push") || !strcmp(mnem, "pushq")) {
                 cur->frame_bytes += 8;
             }
@@ -551,6 +625,15 @@ WkyAsmStatus wky_asm_gate_check_text(Arena *arena,
                                 calls_target = 1;
                                 if (target == mf) addr_taken = 1;
                                 break;
+                            }
+                            if (in->op == MIR_OP_BOX_LAMBDA_NEW && in->has_src_path) {
+                                const MirType *st = mir_resolve_path_type(mir, cmf, &in->src_path);
+                                const MirStruct *ls = (st && st->kind == MIR_TY_STRUCT) ? mir_find_struct(mir, st->name) : NULL;
+                                if (ls && ls->lambda_call_fn && !strcmp(ls->lambda_call_fn, target->name)) {
+                                    calls_target = 1;
+                                    if (target == mf) addr_taken = 1;
+                                    break;
+                                }
                             }
                         }
                     }

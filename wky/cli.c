@@ -85,7 +85,7 @@ static int still_flag_takes_value(const char *f) {
         "--meter-mesi", "--mesi-cores", "--mesi-ops", "--mesi-seed",
         "--mesi-min-scaling", "--mesi-max-skew",
         "--anchor-base", "--anchor-release", "--delta-file", "--today",
-        "--validate-package", "--definition", "--pgo-use", NULL
+        "--validate-package", "--definition", "--pgo-use", "--explain", NULL
     };
     for (int i = 0; k[i]; ++i)
         if (!strcmp(f, k[i])) return 1;
@@ -97,8 +97,9 @@ static int is_analysis_only_flag(const char *f) {
         "--emit-mir", "--check-mir", "--emit-mir-ir", "--emit-mir-obj",
         "--check-genesis", "--anchor-base", "--anchor-release",
         "--meter-mesi", "--spec-bind", "--emit-c-shells",
-        "--emit-lean-challenge", "--interp-func",
-        "--symbols", "--definition", "--migrate-contracts", NULL
+        "--emit-lean-challenge", "--emit-lean-model", "--verify-lean-model",
+        "--check-alethe", "--check-cpc", "--qed-challenge", "--qed-candidate",
+        "--interp-func", "--symbols", "--definition", "--migrate-contracts", NULL
     };
     for (int i = 0; k[i]; ++i)
         if (!strcmp(f, k[i])) return 1;

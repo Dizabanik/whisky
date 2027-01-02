@@ -1137,6 +1137,69 @@ pub fn u64 bump_stats(atomic<u64> hits) {
     print("  [ok] ARM64 release/acquire happens-before & dynamic-bound wait-free loops")
 
 
+def test_phase1_concurrency_regressions(td):
+    cases = [
+        # Sibling non-atomic field race inside a struct holding an atomic field must be rejected.
+        ("p1_lf_sibling_field", """
+struct BoxWithAtom {
+    atomic<u64> a;
+    u64 plain;
+}
+@progress(lock_free)
+pub fn u64 bad_sibling(mut BoxWithAtom b) {
+    linearize();
+    while (true) {
+        u64 cur = b.a.load(memory_order.acquire);
+        b.plain = cur;
+        if (b.a.compare_exchange_strong(mut cur, cur +% 1, memory_order.acq_rel, memory_order.acquire)) {
+            return b.plain;
+        }
+    }
+}
+""", False),
+        # Vyukov seq publish store adding 0 must NOT pass lock-free certification.
+        ("p1_lf_vyukov_zero", """
+struct Slot {
+    atomic<u64> seq;
+    u64 val;
+}
+@progress(lock_free)
+pub fn void bad_seq(mut Slot s, u64 pos) {
+    linearize();
+    while (true) {
+        u64 sq = s.seq.load(memory_order.acquire);
+        if (sq == pos) {
+            s.seq.store(pos +% 0, memory_order.release);
+            return;
+        }
+    }
+}
+""", False),
+        # box_lambda call inside @linearizable must fail closed.
+        ("p1_lin_box_lambda", """
+@linearizable(counter)
+pub fn u64 bad_cb(atomic<u64> c, box_lambda<u64()> cb) {
+    linearize();
+    return cb() +% c.load();
+}
+""", False),
+        # wky_mutex_lock / blocking call inside @no_blocking must fail closed.
+        ("p1_noblock_mutex", """
+@no_blocking
+pub fn void bad_lock(mut mutex<u64> m) {
+    m.lock();
+}
+""", False),
+    ]
+    for nm, src, exp_ok in cases:
+        p = td / f"{nm}.wky"
+        p.write_text(src)
+        r = subprocess.run([STILL, "--check", "--check-concurrency", str(p)],
+                           capture_output=True, text=True)
+        assert (r.returncode == 0) == exp_ok, (nm, exp_ok, r.returncode, r.stdout, r.stderr)
+    print("  [ok] Phase 1 concurrency regressions (sibling field, Vyukov +0, box_lambda, @no_blocking)")
+
+
 def main():
     print("Running Whisky Atomics & Lock-Free Concurrency suite...")
     with tempfile.TemporaryDirectory() as tmp:
@@ -1144,6 +1207,7 @@ def main():
         test_static_negatives(td)
         test_verifier_upgrades(td)
         test_wave13_14_hb_and_dyn_waitfree(td)
+        test_phase1_concurrency_regressions(td)
         test_runtime_all_ops_and_wait_notify(td)
         test_concurrent_structures_and_move_drops(td)
         test_unique_move_drop_counts(td)

@@ -183,7 +183,7 @@ static int is_empty_clause_sexpr(const char *s) {
     return *s == ')';
 }
 
-static int scan_alethe_commands(Arena *arena, const char **pp, int depth,
+static int scan_alethe_commands(Arena *arena, const char **pp, int depth, int in_anchor,
                                 WkyAletheReport *rep, int *saw_empty_clause,
                                 int *saw_unsat, char *err_buf, size_t err_cap) {
     const char *p = *pp;
@@ -208,7 +208,7 @@ static int scan_alethe_commands(Arena *arena, const char **pp, int depth,
         p++; /* consume '(' */
         skip_ws_cmt(&p);
         if (*p == '(' && depth == 0) {
-            if (!scan_alethe_commands(arena, &p, depth + 1, rep,
+            if (!scan_alethe_commands(arena, &p, depth + 1, in_anchor, rep,
                                       saw_empty_clause, saw_unsat, err_buf, err_cap))
                 return 0;
             skip_ws_cmt(&p);
@@ -243,7 +243,7 @@ static int scan_alethe_commands(Arena *arena, const char **pp, int depth,
                 snprintf(err_buf, err_cap, "malformed (step ...) clause");
                 return 0;
             }
-            if ((depth == 0 || depth == 1) && saw_empty_clause && is_empty_clause_sexpr(cl_start))
+            if (in_anchor == 0 && saw_empty_clause && is_empty_clause_sexpr(cl_start))
                 *saw_empty_clause = 1;
             while (1) {
                 skip_ws_cmt(&p);
@@ -301,7 +301,7 @@ static int scan_alethe_commands(Arena *arena, const char **pp, int depth,
                     }
                     continue;
                 }
-                if (!scan_alethe_commands(arena, &p, depth + 1, rep,
+                if (!scan_alethe_commands(arena, &p, depth + 1, in_anchor + 1, rep,
                                           saw_empty_clause, saw_unsat, err_buf, err_cap))
                     return 0;
             }
@@ -360,7 +360,7 @@ WkyAletheStatus wky_alethe_verify_proof(Arena *arena,
     const char *p = src;
     int saw_empty_clause = 0;
     int saw_unsat = 0;
-    if (!scan_alethe_commands(arena, &p, 0, &rep, &saw_empty_clause, &saw_unsat,
+    if (!scan_alethe_commands(arena, &p, 0, 0, &rep, &saw_empty_clause, &saw_unsat,
                               err_buf, err_cap)) {
         free(loaded);
         if (report_out) *report_out = rep;
@@ -757,19 +757,24 @@ int check_lockfile_cpc_pin(const char *root_hex, const char *tree_hex,
         if (k1 || k2) {
             const char *q1 = strchr(k1 ? k1 : k2, '"');
             const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-            if (q1 && q2 && (size_t)(q2 - q1 - 1) == 64) {
-                char pinned[65];
-                memcpy(pinned, q1 + 1, 64);
-                pinned[64] = '\0';
-                const char *actual = k1 ? root_hex : tree_hex;
-                if (strcmp(pinned, actual) != 0) {
-                    snprintf(err_buf, err_cap,
-                             "CPC signature pin FAILED: %s in '%s' does not match runtime digest (lock=%.16s..., actual=%.16s...)",
-                             k1 ? "cpc_sig_sha256" : "cpc_tree_sha256",
-                             lp, pinned, actual);
-                    ok = 0;
-                    break;
-                }
+            if (!q1 || !q2 || (size_t)(q2 - q1 - 1) != 64) {
+                snprintf(err_buf, err_cap,
+                         "CPC signature pin FAILED: malformed %s in '%s'",
+                         k1 ? "cpc_sig_sha256" : "cpc_tree_sha256", lp);
+                ok = 0;
+                break;
+            }
+            char pinned[65];
+            memcpy(pinned, q1 + 1, 64);
+            pinned[64] = '\0';
+            const char *actual = k1 ? root_hex : tree_hex;
+            if (strcmp(pinned, actual) != 0) {
+                snprintf(err_buf, err_cap,
+                         "CPC signature pin FAILED: %s in '%s' does not match runtime digest (lock=%.16s..., actual=%.16s...)",
+                         k1 ? "cpc_sig_sha256" : "cpc_tree_sha256",
+                         lp, pinned, actual);
+                ok = 0;
+                break;
             }
         }
     }
