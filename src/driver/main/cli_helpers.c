@@ -483,6 +483,8 @@ void usage(const char *prog) {
            "  --reinstate-checks         emit every proof-elided check as an independent trap (differential test mode)\n"
            "  --migrate-contracts        rewrite legacy ensures/post(x) clauses to explicit @contract_v2 on stdout\n"
            "  --vir-check                verify scalar M0 subset via custom SSA Vir + independent manifest + CPC/Ethos\n"
+           "  --vir-only                 run Vir verification without legacy contract_check\n"
+           "  --vir-backend=cpc|z3       select Vir solver backend (default cpc; z3 enables fast dev cache & replay)\n"
            "  --vir-math-int             use mathematical Int (QF_LIA) mode with --vir-check (unsigned/linear subset)\n"
            "  --no-vc-cache              disable per-function content-addressed VC cache (.wky-cache/shards/)\n"
            "  --vc-cache-dir=<path>      override per-function VC cache shard directory\n"

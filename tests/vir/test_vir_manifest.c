@@ -79,6 +79,14 @@ int main(void) {
     mark_all_discharged(ok_obs, vf.ob_count);
     assert(vir_validate_manifest(exp, exp_cnt, ok_obs, vf.ob_count, vf.mir_sha256, 1, err, sizeof(err)) == VIR_VAL_OK);
 
+    /* 0b. Z3-verified obligations pass VIR_BACKEND_Z3 but MUST fail VIR_BACKEND_CPC_ETHOS! */
+    VirObligation *z3_obs = clone_obs(&arena, ok_obs, vf.ob_count);
+    z3_obs[0].status = VIR_OB_VERIFIED_Z3;
+    assert(vir_validate_manifest_backend(exp, exp_cnt, z3_obs, vf.ob_count, vf.mir_sha256, 1,
+                                         VIR_BACKEND_Z3, err, sizeof(err)) == VIR_VAL_OK);
+    assert(vir_validate_manifest_backend(exp, exp_cnt, z3_obs, vf.ob_count, vf.mir_sha256, 1,
+                                         VIR_BACKEND_CPC_ETHOS, err, sizeof(err)) == VIR_VAL_UNRESOLVED_OB);
+
     /* 1. Missing obligation rejected (drop div0). */
     assert(vir_validate_manifest(exp, exp_cnt, ok_obs + 1, vf.ob_count - 1, vf.mir_sha256, 1, err, sizeof(err)) == VIR_VAL_MISSING_OB);
 

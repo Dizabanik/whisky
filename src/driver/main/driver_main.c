@@ -1,4 +1,85 @@
 #include "main_internal.h"
+#include "still/mir_interp.h"
+
+static int vir_parse_u128_b(const char *s, int base, unsigned __int128 *out) {
+	unsigned __int128 v = 0;
+	int any = 0;
+	while (*s) {
+		int d = -1;
+		if (*s >= '0' && *s <= '9') d = *s - '0';
+		else if (base == 16 && *s >= 'a' && *s <= 'f') d = 10 + (*s - 'a');
+		else if (base == 16 && *s >= 'A' && *s <= 'F') d = 10 + (*s - 'A');
+		else break;
+		if (d >= base) break;
+		v = v * (unsigned)base + (unsigned)d;
+		any = 1;
+		s++;
+	}
+	*out = v;
+	return any;
+}
+
+static int vir_driver_replay(const MirModule *mod, const char *func_name,
+                             const char *ce, char *out, size_t cap) {
+	if (!mod || !func_name || !ce || !*ce || !out || !cap) return 0;
+	const MirFunc *fn = mir_find_func(mod, func_name);
+	if (!fn || fn->is_extern || !fn->block_count) return 0;
+	unsigned __int128 *args = calloc(fn->param_count ? fn->param_count : 1u, sizeof(*args));
+	if (!args) return 0;
+	for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+		const MirType *pt = fn->params[pi].type;
+		if (!pt || fn->params[pi].mode == MIR_MODE_MUT || fn->params[pi].mode == MIR_MODE_OUT ||
+		    !fn->params[pi].name) {
+			free(args);
+			return 0;
+		}
+		switch (pt->kind) {
+		case MIR_TY_BOOL: case MIR_TY_CHAR:
+		case MIR_TY_I8: case MIR_TY_U8: case MIR_TY_I16: case MIR_TY_U16:
+		case MIR_TY_I32: case MIR_TY_U32: case MIR_TY_I64: case MIR_TY_U64:
+		case MIR_TY_I128: case MIR_TY_U128:
+			break;
+		default:
+			free(args);
+			return 0;
+		}
+		char needle[192];
+		snprintf(needle, sizeof(needle), "(define-fun v_%s ", fn->params[pi].name);
+		const char *hit = strstr(ce, needle);
+		if (!hit) continue;
+		const char *p = hit + strlen(needle);
+		while (*p == ' ') p++;
+		if (*p == '(') { int d = 0; while (*p) { if (*p == '(') d++; else if (*p == ')') { d--; if (!d) { p++; break; } } p++; } }
+		while (*p == ' ') p++;
+		if (*p == '(') { int d = 0; while (*p) { if (*p == '(') d++; else if (*p == ')') { d--; if (!d) { p++; break; } } p++; } }
+		else while (*p && *p != ' ') p++;
+		while (*p == ' ') p++;
+		if (!strncmp(p, "#x", 2)) (void)vir_parse_u128_b(p + 2, 16, &args[pi]);
+		else if (!strncmp(p, "#b", 2)) (void)vir_parse_u128_b(p + 2, 2, &args[pi]);
+		else if (!strncmp(p, "true", 4)) args[pi] = 1u;
+		else if (!strncmp(p, "false", 5)) args[pi] = 0u;
+		else if (*p == '(' && p[1] == '-' && p[2] == ' ') {
+			unsigned __int128 mag = 0;
+			(void)vir_parse_u128_b(p + 3, 10, &mag);
+			args[pi] = 0u - mag;
+		} else if (isdigit((unsigned char)*p)) {
+			(void)vir_parse_u128_b(p, 10, &args[pi]);
+		}
+		if (pt->kind == MIR_TY_I8) args[pi] = (unsigned __int128)(__int128)(int8_t)args[pi];
+		else if (pt->kind == MIR_TY_I16) args[pi] = (unsigned __int128)(__int128)(int16_t)args[pi];
+		else if (pt->kind == MIR_TY_I32) args[pi] = (unsigned __int128)(__int128)(int32_t)args[pi];
+		else if (pt->kind == MIR_TY_I64) args[pi] = (unsigned __int128)(__int128)(int64_t)args[pi];
+	}
+	unsigned __int128 rv = 0;
+	char ierr[256] = "";
+	WkyInterpStatus st = mir_interp_call_u128(mod, func_name, args, fn->param_count, 50000, &rv, ierr, sizeof(ierr));
+	free(args);
+	if (st == WKY_INTERP_TRAP_OVERFLOW) { snprintf(out, cap, "replayed: %s overflows", func_name); return 1; }
+	if (st == WKY_INTERP_TRAP_DIV0) { snprintf(out, cap, "replayed: %s divides by zero", func_name); return 1; }
+	if (st == WKY_INTERP_TRAP_SHIFT) { snprintf(out, cap, "replayed: %s shifts out of range", func_name); return 1; }
+	if (st == WKY_INTERP_OK) { snprintf(out, cap, "replayed: %s returned %llu", func_name, (unsigned long long)rv); return 2; }
+	return 0;
+}
 
 #ifdef WKY_COLLECTIONS_LIB_FROM_BIN
 #ifdef __APPLE__
@@ -62,6 +143,7 @@ int main(int argc, char **argv) {
 	int vir_check = 0;
 	int vir_only = 0;
 	int vir_math_int = 0;
+	VirSolverBackend vir_backend = VIR_BACKEND_CPC_ETHOS;
 	int vc_cache_enable = 1;
 	const char *vc_cache_dir = NULL;
 	int vc_cache_stats = 0;
@@ -227,6 +309,22 @@ int main(int argc, char **argv) {
             vir_only = 1;
         } else if (strcmp(argv[i], "--vir-math-int") == 0) {
             vir_math_int = 1;
+        } else if (strncmp(argv[i], "--vir-backend=", 14) == 0) {
+            const char *vb = argv[i] + 14;
+            if (strcmp(vb, "z3") == 0) vir_backend = VIR_BACKEND_Z3;
+            else if (strcmp(vb, "cpc") == 0) vir_backend = VIR_BACKEND_CPC_ETHOS;
+            else {
+                fprintf(stderr, "still: invalid --vir-backend '%s' (expected 'cpc' or 'z3')\n", vb);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--vir-backend") == 0 && i + 1 < argc) {
+            const char *vb = argv[++i];
+            if (strcmp(vb, "z3") == 0) vir_backend = VIR_BACKEND_Z3;
+            else if (strcmp(vb, "cpc") == 0) vir_backend = VIR_BACKEND_CPC_ETHOS;
+            else {
+                fprintf(stderr, "still: invalid --vir-backend '%s' (expected 'cpc' or 'z3')\n", vb);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--no-vc-cache") == 0) {
             vc_cache_enable = 0;
         } else if (strncmp(argv[i], "--vc-cache-dir=", 15) == 0) {
@@ -972,8 +1070,19 @@ int main(int argc, char **argv) {
 		}
 	}
 	if (vir_check) {
+		if ((strict_cert || release_mode) && vir_backend == VIR_BACKEND_Z3) {
+			fprintf(stderr, "still: --vir-backend=z3 is forbidden under --strict-cert/--release (use cpc)\n");
+			free(expanded);
+			arena_free(&a);
+			return 2;
+		}
 		uint32_t vir_funcs = 0, vir_obs = 0;
 		VirArithMode vmode = vir_math_int ? VIR_ARITH_MATH_INT : VIR_ARITH_BV;
+		VirCacheOpts vcopts = {
+			.enable_cache = (vir_backend == VIR_BACKEND_Z3 && vc_cache_enable && !strict_cert && !release_mode),
+			.cache_dir = vc_cache_dir
+		};
+		VirCacheStats vcstats = {0};
 		for (MirFunc *fn = mir->funcs; fn; fn = fn->next) {
 			if (fn->is_extern || fn->block_count == 0) continue;
 			if (fn->name && strcmp(fn->name, "__wky_globals_init") == 0) continue;
@@ -987,7 +1096,8 @@ int main(int argc, char **argv) {
 				arena_free(&a);
 				return 1;
 			}
-			if (!vir_verify_func_strict(&a, mir, fn, vmode, cpc_sig_path, &vf, verr, sizeof(verr))) {
+			if (!vir_verify_func_ex(&a, mir, fn, vmode, vir_backend, cpc_sig_path,
+			                        &vcopts, &vcstats, vir_driver_replay, &vf, verr, sizeof(verr))) {
 				for (MirFunc *rf = mir->funcs; rf; rf = rf->next) {
 					rf->depth_bound_proved = 0;
 					if (rf->evidence.depth == WKY_PROP_VERIFIED && rf->assurance.max_depth > 0)
@@ -1003,7 +1113,10 @@ int main(int argc, char **argv) {
 				arena_free(&a);
 				return 1;
 			}
-			fn->evidence.vir_cpc = WKY_PROP_VERIFIED;
+			if (vir_backend == VIR_BACKEND_CPC_ETHOS)
+				fn->evidence.vir_cpc = WKY_PROP_VERIFIED;
+			else if (vir_only)
+				fn->evidence.contracts = WKY_PROP_VERIFIED;
 			if (vf.depth_bound_proved) {
 				fn->depth_bound_proved = 1;
 				fn->evidence.depth = WKY_PROP_VERIFIED;
@@ -1011,8 +1124,16 @@ int main(int argc, char **argv) {
 			vir_funcs++;
 			vir_obs += vf.ob_count;
 		}
-		printf("vir: PASS (%u funcs, %u obligations certified via cvc5 CPC + Ethos, mode=%s)\n",
-		       vir_funcs, vir_obs, vir_math_int ? "math_int" : "bv");
+		if (vc_cache_stats && vir_backend == VIR_BACKEND_Z3) {
+			printf("vir-cache: hits=%u misses=%u writes=%u tampered=%u funcs=%u obligations=%u elapsed_ms=%.2f\n",
+			       vcstats.cache_hits, vcstats.cache_misses, vcstats.cache_writes,
+			       vcstats.cache_tampered, vcstats.funcs_checked, vcstats.obligations_checked,
+			       vcstats.elapsed_ms);
+		}
+		printf("vir: PASS (%u funcs, %u obligations %s, mode=%s)\n",
+		       vir_funcs, vir_obs,
+		       vir_backend == VIR_BACKEND_CPC_ETHOS ? "certified via cvc5 CPC + Ethos" : "verified via Z3",
+		       vir_math_int ? "math_int" : "bv");
 	}
 	if (anchor_base || anchor_release) {
 		WkyDeltaSpec dspec;

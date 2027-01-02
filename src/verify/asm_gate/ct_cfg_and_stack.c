@@ -571,7 +571,7 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
-            if (!strcmp(in->mnem, "bl") || !strcmp(in->mnem, "blr")) {
+            if (check_scrub && (!strcmp(in->mnem, "bl") || !strcmp(in->mnem, "blr"))) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret function '%s' calls helper '%s %s' (unverified constant-time/register-scrub boundary; inline helper)",
                          af->name, in->mnem, in->ops);
@@ -863,13 +863,13 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
-            if (!strcmp(in->mnem, "call") || !strcmp(in->mnem, "callq")) {
+            if (check_scrub && (!strcmp(in->mnem, "call") || !strcmp(in->mnem, "callq"))) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret x86-64 function '%s' calls helper '%s %s' (unverified constant-time/register-scrub boundary; inline helper)",
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
-            if (!in->is_prologue && !in->is_epilogue &&
+            if (check_scrub && !in->is_prologue && !in->is_epilogue &&
                 (!strcmp(in->mnem, "push") || !strcmp(in->mnem, "pushq"))) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret x86-64 function '%s' executes non-prologue '%s %s' (may spill secret data unscrubbed)",

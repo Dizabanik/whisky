@@ -97,6 +97,7 @@ typedef struct {
     int no_auto;          /* --no-auto */
     int vir_check;        /* --vir / --vir-check */
     int vir_math_int;     /* --vir-math-int */
+    const char *vir_backend; /* "cpc" | "z3" (NULL = default) */
     int verify_inventory; /* --verify-inventory */
     int explain_contracts;/* --explain-contracts */
     int explain_facts;    /* --explain-facts */

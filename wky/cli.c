@@ -85,7 +85,8 @@ static int still_flag_takes_value(const char *f) {
         "--meter-mesi", "--mesi-cores", "--mesi-ops", "--mesi-seed",
         "--mesi-min-scaling", "--mesi-max-skew",
         "--anchor-base", "--anchor-release", "--delta-file", "--today",
-        "--validate-package", "--definition", "--pgo-use", "--explain", NULL
+        "--validate-package", "--definition", "--pgo-use", "--explain",
+        "--vir-backend", NULL
     };
     for (int i = 0; k[i]; ++i)
         if (!strcmp(f, k[i])) return 1;
@@ -348,6 +349,10 @@ int wky_parse_args(int argc, char **argv, WkyOpts *o) {
                 else if (!strcmp(a, "--strict-cert") || !strcmp(a, "--strict")) saw_strict = 1;
                 else if (!strcmp(a, "--verify-contracts")) saw_contracts = 1;
                 else if (!strncmp(a, "--bounds-check=", 15)) o->bounds_check = a + 15;
+                else if (!strncmp(a, "--vir-backend=", 14)) o->vir_backend = a + 14;
+                else if (!strcmp(a, "--vir-backend") && i + 1 < argc) {
+                    o->vir_backend = argv[i + 1];
+                }
                 else if (saw_release && (!strcmp(a, "--today") || !strncmp(a, "--today=", 8) ||
                                          !strcmp(a, "--check") || !strcmp(a, "--no-vc-cache") ||
                                          !strncmp(a, "--lean-fallback=off", 19))) {
@@ -462,6 +467,19 @@ int wky_parse_args(int argc, char **argv, WkyOpts *o) {
             o->vir_check = 1;
         } else if (!strcmp(a, "--vir-math-int")) {
             o->vir_math_int = 1;
+        } else if (!strncmp(a, "--vir-backend=", 14)) {
+            o->vir_backend = a + 14;
+            if (strcmp(o->vir_backend, "cpc") != 0 && strcmp(o->vir_backend, "z3") != 0) {
+                fprintf(stderr, "wky: --vir-backend expects 'cpc' or 'z3'\n");
+                return 0;
+            }
+        } else if (!strcmp(a, "--vir-backend")) {
+            REQUIRE_NEXT_ARG(a);
+            o->vir_backend = argv[++i];
+            if (strcmp(o->vir_backend, "cpc") != 0 && strcmp(o->vir_backend, "z3") != 0) {
+                fprintf(stderr, "wky: --vir-backend expects 'cpc' or 'z3'\n");
+                return 0;
+            }
         } else if (!strcmp(a, "--no-asm-gate")) {
             o->no_asm_gate = 1;
         } else if (!strcmp(a, "--asm-gate")) {
@@ -566,10 +584,18 @@ int wky_parse_args(int argc, char **argv, WkyOpts *o) {
             fprintf(stderr, "wky: --bounds-check=never is forbidden in release builds\n");
             return 0;
         }
+        if (o->vir_backend && !strcmp(o->vir_backend, "z3")) {
+            fprintf(stderr, "wky: --vir-backend=z3 is forbidden in release builds (use cpc)\n");
+            return 0;
+        }
     }
     if (saw_strict) {
         if (saw_draft) {
             fprintf(stderr, "wky: --draft is forbidden with --strict\n");
+            return 0;
+        }
+        if (o->vir_backend && !strcmp(o->vir_backend, "z3")) {
+            fprintf(stderr, "wky: --vir-backend=z3 is forbidden with --strict (use cpc)\n");
             return 0;
         }
         if (saw_contracts) {

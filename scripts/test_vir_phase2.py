@@ -887,6 +887,106 @@ pub fn result<i32, i32> bad_vec_rb(mut vec<i32> v, bool fail) {
     print("  [ok] Vir --vir-only Phase 2 regressions (VIR-C2/C3/C8/C9/H3/H10, VIR-M3/M19, DX-C15)")
 
 
+def test_vir_phase3_backend_and_cache(td: Path):
+    if not shutil.which("z3", path=ENV["PATH"]):
+        print("  [skip] z3 unavailable; skipping Phase 3 Vir Z3 backend/cache tests")
+        return
+
+    src_two = """
+const u64 SCALE = 2;
+@no_abort
+@requires(x < 100)
+@ensures(ret == x + 1)
+pub fn u32 inc_ok(u32 x) { return x + 1; }
+
+@no_abort
+@requires(a < 100 && b < 100)
+@ensures(ret == a + b)
+pub fn u32 add_ok(u32 a, u32 b) { return a + b; }
+"""
+    cdir = td / "vir_vc_cache"
+    # 1. Cold run: misses == 2, writes == 2
+    r1 = run_still(td, "v3_mod.wky", src_two,
+                   ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
+    assert r1.returncode == 0 and "verified via Z3" in r1.stdout, (r1.stdout, r1.stderr)
+    assert "vir-cache: hits=0 misses=2 writes=2 tampered=0" in r1.stdout, r1.stdout
+
+    # 2. Warm unchanged run: hits == 2, misses == 0, writes == 0
+    r2 = run_still(td, "v3_mod.wky", src_two,
+                   ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
+    assert r2.returncode == 0 and "vir-cache: hits=2 misses=0 writes=0 tampered=0" in r2.stdout, r2.stdout
+
+    # 3. Touch one function: hits == 1, misses == 1, writes == 1
+    src_touch = src_two.replace("return x + 1;", "return (x + 1); // tweaked\n") + "\n@no_abort\npub fn u32 extra(u32 z) requires z < 50 { return z + 2; }\n"
+    r3 = run_still(td, "v3_mod.wky", src_touch,
+                   ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
+    assert r3.returncode == 0 and "vir-cache: hits=2 misses=1 writes=1 tampered=0" in r3.stdout, r3.stdout
+
+    # 4. Mutate const global -> MUST invalidate cache (zero stale hits!)
+    r4 = run_still(td, "v3_mod.wky", src_two.replace("SCALE = 2", "SCALE = 3"),
+                   ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
+    assert r4.returncode == 0 and "vir-cache: hits=0 misses=2 writes=2 tampered=0" in r4.stdout, r4.stdout
+
+    # 5. Math-int mode uses distinct cache key
+    r5 = run_still(td, "v3_mod.wky", src_two,
+                   ["--vir-only", "--vir-backend=z3", "--vir-math-int", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
+    assert r5.returncode == 0 and "vir-cache: hits=0 misses=2 writes=2 tampered=0" in r5.stdout, r5.stdout
+
+    # 6. Refuted obligation produces concrete counterexample replay!
+    r_ce = run_still(td, "v3_ce.wky",
+                     "@no_abort\npub fn i32 bad_div(i32 x) { return 10 / x; }\n",
+                     ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_ce.returncode != 0 and "refuted" in r_ce.stderr and "replayed:" in r_ce.stderr, (r_ce.stdout, r_ce.stderr)
+
+    # 7. --vir-backend=z3 MUST be rejected under --strict-cert and --release (both still and wky)!
+    p_sc = td / "v3_sc.wky"
+    p_sc.write_text("@no_abort\npub fn i32 main() { return 0; }\n")
+    for bad_flags in (
+        ["--strict-cert", "--vir-check", "--vir-backend=z3"],
+        ["--release", "--vir-check", "--vir-backend=z3"],
+    ):
+        rs = subprocess.run([str(STILL)] + bad_flags + [str(p_sc)], capture_output=True, text=True, env=ENV)
+        assert rs.returncode == 2 and "forbidden" in rs.stderr, (bad_flags, rs.returncode, rs.stderr)
+    wky_bin = STILL.parent / "wky"
+    if wky_bin.is_file():
+        for wflags in (
+            ["build", "--strict", "--vir-backend=z3", str(p_sc)],
+            ["release", "--vir-backend=z3", str(p_sc)],
+            ["release", str(p_sc), "--", "--vir-backend=z3"],
+        ):
+            rw = subprocess.run([str(wky_bin)] + wflags, capture_output=True, text=True, env=ENV)
+            assert rw.returncode == 2, (wflags, rw.returncode, rw.stderr)
+
+    # 8. Tampered shard AND symlink shard MUST fail closed!
+    shards = sorted(cdir.glob("*.wvc_vir"))
+    assert shards, "expected .wvc_vir cache shards"
+    orig_bytes = shards[0].read_bytes()
+    shards[0].write_bytes(orig_bytes.replace(b"depth_proved=0", b"depth_proved=1"))
+    r_tam = run_still(td, "v3_mod.wky", src_two,
+                      ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
+    assert r_tam.returncode != 0 and "integrity FAILED" in r_tam.stderr, (r_tam.stdout, r_tam.stderr)
+    shards[0].write_bytes(orig_bytes)
+
+    sym_dir = td / "vir_vc_sym"
+    sym_dir.mkdir()
+    real_target = td / "real_shard.wvc_vir"
+    real_target.write_bytes(orig_bytes)
+    (sym_dir / shards[0].name).symlink_to(real_target)
+    r_sym = run_still(td, "v3_mod.wky", src_two,
+                      ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={sym_dir}", "--vc-cache-stats"])
+    assert r_sym.returncode != 0 and "non-regular file/symlink" in r_sym.stderr, (r_sym.stdout, r_sym.stderr)
+
+    # 9. CPC backend ignores Z3 cache shards and writes zero .wvc_vir files
+    if HAS_STRICT:
+        cpc_cdir = td / "vir_cpc_empty"
+        r_cpc = run_still(td, "v3_mod.wky", src_two,
+                          ["--vir-only", "--vir-backend=cpc", f"--vc-cache-dir={cpc_cdir}", "--vc-cache-stats"])
+        assert r_cpc.returncode == 0 and "certified via cvc5 CPC + Ethos" in r_cpc.stdout, (r_cpc.stdout, r_cpc.stderr)
+        assert not cpc_cdir.exists() or not list(cpc_cdir.glob("*.wvc_vir"))
+
+    print("  [ok] Phase 3 VirSolverBackend (Z3 + replay, VC cache hit/miss/invalidation/tamper/symlink, CPC strict reject)")
+
+
 def main():
     print("Running Phase 2.0 Vir & SoundnessM0 test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-vir-p2-") as d:
@@ -895,6 +995,7 @@ def main():
         test_vir_parity_and_ens_isolation(td)
         test_vir_slice_and_vec_edit(td)
         test_vir_phase2_only_regressions(td)
+        test_vir_phase3_backend_and_cache(td)
         test_lean_m0_soundness(td)
     print("Phase 2.0 Vir & SoundnessM0 tests PASSED!")
 

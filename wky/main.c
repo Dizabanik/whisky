@@ -685,6 +685,10 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
 
     if (o->vir_check) sv_push(&argv, "--vir-check");
     if (o->vir_math_int) sv_push(&argv, "--vir-math-int");
+    if (o->vir_backend) {
+        char *vb = wky_asprintf("--vir-backend=%s", o->vir_backend);
+        sv_push_owned(&argv, vb);
+    }
 
     /* Post-optimization asm-gate: enabled by default on codegen builds (except --draft / --no-asm-gate). */
     int want_asm_gate = (!is_release_cmd && !is_check_cmd && !o->has_analysis_only &&

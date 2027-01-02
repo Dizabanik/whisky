@@ -824,8 +824,16 @@ void compute_func_vc_key(Arena *arena, const MirModule *mod, const MirFunc *fn,
     /* Include module globals and enums so changes to global consts or enum tags invalidate cache. */
     fprintf(f, "---GLOBALS---\n");
     for (const MirGlobal *g = mod->globals; g; g = g->next) {
-        fprintf(f, "g %s const=%d ty=%d\n",
-                g->name ? g->name : "", g->is_const ? 1 : 0, g->type ? (int)g->type->kind : -1);
+        fprintf(f, "g %s const=%d pub=%d ty=%d ik=%d ii=%lld ih=%llu hih=%d\n",
+                g->name ? g->name : "", g->is_const ? 1 : 0, g->is_pub ? 1 : 0,
+                g->type ? (int)g->type->kind : -1, g->init_kind,
+                (long long)g->init_int, (unsigned long long)g->init_int_hi, g->has_init_int_hi);
+        if (g->init_kind == 2) fprintf(f, "gf %.17g\n", g->init_float);
+        else if (g->init_kind == 3 && g->init_str) {
+            fprintf(f, "gs %zu:", g->init_str_len);
+            fwrite(g->init_str, 1, g->init_str_len, f);
+            fputc('\n', f);
+        }
     }
     fprintf(f, "---ENUMS---\n");
     for (const MirEnum *e = mod->enums; e; e = e->next) {

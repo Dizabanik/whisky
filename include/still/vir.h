@@ -26,6 +26,30 @@ typedef enum {
 } VirArithMode;
 
 typedef enum {
+    VIR_BACKEND_CPC_ETHOS = 0,
+    VIR_BACKEND_Z3 = 1
+} VirSolverBackend;
+
+typedef struct {
+    int enable_cache;       /* honored ONLY for VIR_BACKEND_Z3 && !strict_cert && !release_mode */
+    const char *cache_dir;  /* defaults to ".wky-cache/vir" when NULL */
+} VirCacheOpts;
+
+typedef struct {
+    uint32_t funcs_checked;
+    uint32_t cache_hits;
+    uint32_t cache_misses;
+    uint32_t cache_writes;
+    uint32_t cache_tampered;
+    uint32_t obligations_checked;
+    double elapsed_ms;
+} VirCacheStats;
+
+/* Optional concrete counterexample replay hook (supplied by driver using mir_interp). */
+typedef int (*VirReplayFn)(const MirModule *mod, const char *func_name,
+                           const char *smt_model, char *out_buf, size_t out_cap);
+
+typedef enum {
     VIR_OB_OVERFLOW = 0,
     VIR_OB_UNDERFLOW,
     VIR_OB_DIV0,
@@ -47,6 +71,7 @@ typedef enum {
 typedef enum {
     VIR_OB_UNRESOLVED = 0,
     VIR_OB_VERIFIED_CPC_ETHOS,
+    VIR_OB_VERIFIED_Z3,
     VIR_OB_REFUTED,
     VIR_OB_TIMEOUT_UNRESOLVED,
     VIR_OB_UNKNOWN_UNRESOLVED
@@ -162,6 +187,40 @@ VirValidateStatus vir_validate_manifest(const VirObligation *expected,
 char *vir_emit_smt2_obligation(Arena *arena,
                                const VirFunc *vf,
                                const VirObligation *ob);
+
+/* Compute content-addressed cache key for (mod, fn, mode, backend). */
+void vir_compute_vc_cache_key(Arena *arena,
+                              const MirModule *mod,
+                              const MirFunc *fn,
+                              VirArithMode mode,
+                              VirSolverBackend backend,
+                              char out_hex[65]);
+
+/* Verify a single MirFunc via pluggable VirSolverBackend (Z3 fast dev backend
+ * with model extraction/replay & MAC-authenticated VC caching, or strict
+ * cvc5 CPC + Ethos 0.3.0 backend with caching unconditionally disabled). */
+int vir_verify_func_ex(Arena *arena,
+                       const MirModule *mod,
+                       const MirFunc *fn,
+                       VirArithMode mode,
+                       VirSolverBackend backend,
+                       const char *cpc_sig_path,
+                       const VirCacheOpts *cache_opts,
+                       VirCacheStats *cache_stats,
+                       VirReplayFn replay_fn,
+                       VirFunc *out_vf,
+                       char *err_buf, size_t err_cap);
+
+/* Validate manifest with explicit backend (CPC requires VIR_OB_VERIFIED_CPC_ETHOS;
+ * Z3 accepts VIR_OB_VERIFIED_Z3 or VIR_OB_VERIFIED_CPC_ETHOS). */
+VirValidateStatus vir_validate_manifest_backend(const VirObligation *expected,
+                                                uint32_t expected_count,
+                                                const VirObligation *emitted,
+                                                uint32_t emitted_count,
+                                                const char expected_mir_sha256[65],
+                                                int require_discharged,
+                                                VirSolverBackend backend,
+                                                char *err_buf, size_t err_cap);
 
 /* Strictly discharge every obligation in `vf` via cvc5 CPC + Ethos 0.3.0
  * against pinned Cpc.eo. Validates the manifest independently first.
