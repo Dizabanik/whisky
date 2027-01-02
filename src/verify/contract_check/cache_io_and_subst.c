@@ -715,54 +715,6 @@ int build_loop_substs(Arena *arena, uint32_t lc,
     return dx_refs_all_bound(target_node, sv_out->subs, sv_out->count);
 }
 
-static int dx_node_runtime_evaluable(const DxNode *n, int depth) {
-    if (!n || depth > 64) return 0;
-    if (n->is_post) return 0;
-    if (n->sort.kind == DX_SORT_BV && !n->is_wrap && dx_math_bv_sort(n).width >= 512u)
-        return 0;
-    switch (n->kind) {
-    case DX_BOOL:
-    case DX_INT:
-    case DX_VAR:
-        return 1;
-    case DX_FIELD:
-        return dx_node_runtime_evaluable(n->lhs, depth + 1);
-    case DX_INDEX:
-    case DX_FORALL:
-    case DX_EXISTS:
-    case DX_SEQ_EMPTY:
-    case DX_SEQ_CONTENTS:
-    case DX_SEQ_LEN:
-    case DX_SEQ_SLICE:
-    case DX_SEQ_CONCAT:
-    case DX_SEQ_PUSH:
-        return 0;
-    case DX_ITE:
-        return dx_node_runtime_evaluable(n->cond, depth + 1) &&
-               dx_node_runtime_evaluable(n->lhs, depth + 1) &&
-               dx_node_runtime_evaluable(n->rhs, depth + 1);
-    case DX_CAST:
-        if (n->sort.kind == DX_SORT_INT || (n->sort.kind == DX_SORT_BV && n->sort.width > 128u))
-            return 0;
-        return dx_node_runtime_evaluable(n->lhs, depth + 1);
-    case DX_UNOP:
-        return dx_node_runtime_evaluable(n->lhs, depth + 1);
-    case DX_BINOP:
-        if (!n->is_wrap && n->op >= DOP_EQ && n->op <= DOP_GE &&
-            n->lhs && n->rhs &&
-            (n->lhs->sort.kind == DX_SORT_BV || n->rhs->sort.kind == DX_SORT_BV) &&
-            dx_math_cmp_sort(n->lhs, n->rhs).width >= 512u)
-            return 0;
-        if (!n->is_wrap && (n->op == DOP_DIV || n->op == DOP_MOD || n->op == DOP_MUL)) {
-            DxSort ms = dx_math_bv_sort(n);
-            if (ms.kind == DX_SORT_BV && ms.width > 128u) return 0;
-        }
-        return dx_node_runtime_evaluable(n->lhs, depth + 1) &&
-               dx_node_runtime_evaluable(n->rhs, depth + 1);
-    }
-    return 0;
-}
-
 static int struct_inv_runtime_evaluable(Arena *arena, const MirModule *mod,
                                         const MirStruct *s, int depth) {
     if (!s || depth > 32 || s->is_opaque) return 1;
@@ -813,13 +765,15 @@ int wky_mir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mo
     for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
         if (fn->params[pi].mode == MIR_MODE_OUT) continue;
         const MirType *pt = fn->params[pi].type;
-        if (pt && (pt->kind == MIR_TY_VIEW_REF || pt->kind == MIR_TY_OWNER || pt->kind == MIR_TY_HEAP))
+        int wdepth = 0;
+        while (pt && (pt->kind == MIR_TY_VIEW_REF || pt->kind == MIR_TY_OWNER || pt->kind == MIR_TY_HEAP) && wdepth++ < 32)
             pt = pt->inner;
         if (pt && pt->kind == MIR_TY_STRUCT) {
             if (!struct_inv_runtime_evaluable(arena, mod, mir_find_struct(mod, pt->name), 0))
                 return 0;
-        } else if (pt && pt->kind == MIR_TY_ARRAY && pt->inner && pt->inner->kind == MIR_TY_STRUCT) {
-            if (mir_type_has_inv(mod, pt)) return 0;
+        } else if (pt && (pt->kind == MIR_TY_ARRAY || pt->kind == MIR_TY_VIEW_SLICE || pt->kind == MIR_TY_VEC) &&
+                   pt->inner && mir_type_has_inv(mod, pt)) {
+            return 0;
         }
     }
     return 1;

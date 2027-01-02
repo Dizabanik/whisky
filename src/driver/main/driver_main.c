@@ -882,7 +882,7 @@ int main(int argc, char **argv) {
 	                  asm_gate || anchor_base || anchor_release || check_concurrency ||
 	                  spec_bind_path || emit_c_shells || emit_lean_challenge || interp_func;
 	mir->verify_all = verify_all;
-	mir->verify_contracts = verify_contracts;
+	mir->verify_contracts = verify_contracts || vir_only;
 	mir->lean_fallback_mode = lean_fallback_mode;
 	mir->lean_fallback_cache_dir = lean_model_cache ? lean_model_cache : vc_cache_dir;
 	mir->lean_fallback_proof = verify_lean_model;
@@ -1085,6 +1085,7 @@ int main(int argc, char **argv) {
 		VirCacheStats vcstats = {0};
 		for (MirFunc *fn = mir->funcs; fn; fn = fn->next) {
 			if (fn->is_extern || fn->block_count == 0) continue;
+			if (fn->assurance.is_spec_fn || fn->assurance.is_math_fn) continue;
 			if (fn->name && strcmp(fn->name, "__wky_globals_init") == 0) continue;
 			VirFunc vf = {0};
 			char verr[1024] = "";

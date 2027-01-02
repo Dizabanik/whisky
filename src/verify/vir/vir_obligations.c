@@ -1,6 +1,6 @@
 #include "vir_internal.h"
 
-static void vir_bind_val_subs(Arena *arena, const char *name, const VirVal *v,
+static void vir_bind_val_subs(Arena *arena, const MirModule *mod, const char *name, const VirVal *v,
                               const MirType *ty, int force_int, DxSubst *subs, uint32_t *sc) {
     DxSort ds;
     if (!v || !v->valid || !dx_sort_from_mir_type(ty, force_int, &ds)) return;
@@ -11,6 +11,9 @@ static void vir_bind_val_subs(Arena *arena, const char *name, const VirVal *v,
         nd->arr_elems = vir_clone_elems(arena, v);
         nd->arr_len = v->array_len;
     }
+    if (v->is_slice && !v->is_stride && v->slice_base &&
+        strcmp(v->slice_base, "(_ bv0 64)") != 0)
+        nd->arr_base_off = v->slice_base;
     subs[(*sc)++] = (DxSubst){ .name = name, .expr = nd };
     if ((v->is_slice || v->is_vec) && v->slice_len) {
         DxSort ls = { .kind = DX_SORT_BV, .width = 64, .is_signed = 1 };
@@ -19,36 +22,44 @@ static void vir_bind_val_subs(Arena *arena, const char *name, const VirVal *v,
         lnd->kind = DX_VAR; lnd->is_raw_smt = 1; lnd->name = v->slice_len; lnd->sort = ls;
         subs[(*sc)++] = (DxSubst){ .name = vir_fmt(arena, "%s__len", name), .expr = lnd };
     }
-    if (v->is_struct && v->st) {
-        for (uint32_t fi = 0; fi < v->st->field_count; ++fi) {
-            if (!v->elems[fi]) continue;
-            DxSort fs;
-            if (!dx_sort_from_mir_type(v->st->fields[fi].type, force_int, &fs)) continue;
-            DxNode *fnd = arena_alloc(arena, sizeof(*fnd));
-            memset(fnd, 0, sizeof(*fnd));
-            fnd->kind = DX_VAR; fnd->is_raw_smt = 1; fnd->name = v->elems[fi]; fnd->sort = fs;
-            subs[(*sc)++] = (DxSubst){
-                .name = vir_fmt(arena, "%s__%s", name, v->st->fields[fi].name),
-                .expr = fnd
-            };
-        }
+    if (v->is_struct && v->st && (mod || v->st_mod)) {
+        uint32_t cur = 0;
+        vir_struct_bind_leaves(arena, mod ? mod : v->st_mod, v->st, name, v, &cur, force_int, subs, sc);
     }
 }
 
-int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
-                            int include_all_locals,
-                            const char *ret_sym, int has_ret,
-                            const VirVal *ret_val,
-                            const MirType *ret_ty_override,
-                            const char *const *post_syms,
-                            const VirVal *post_vals,
-                            VirArithMode mode,
-                            DxVar **vars_out, uint32_t *vc_out,
-                            DxSubst **subs_out, uint32_t *sc_out) {
+static uint32_t vir_val_sub_cap(const VirVal *v) {
+    uint32_t c = 4u;
+    if (v && v->is_struct && v->st) c += v->elem_count + 2u;
+    if (v && v->is_scalar_arr) c += (uint32_t)v->array_len + 2u;
+    return c;
+}
+
+static int build_env_subst_impl(Arena *arena, const MirModule *mod, const MirFunc *fn, const VirVal *vals,
+                                int include_all_locals,
+                                const uint32_t *extra_lids, uint32_t extra_cnt,
+                                const char *ret_sym, int has_ret,
+                                const VirVal *ret_val,
+                                const MirType *ret_ty_override,
+                                const char *const *post_syms,
+                                const VirVal *post_vals,
+                                VirArithMode mode,
+                                DxVar **vars_out, uint32_t *vc_out,
+                                DxSubst **subs_out, uint32_t *sc_out) {
     uint32_t lc = fn->local_count;
-    uint32_t cap = fn->param_count * (4u + VIR_SCALAR_ARR_MAX * 2u) +
-                   lc * (2u + VIR_SCALAR_ARR_MAX) +
-                   (has_ret ? (4u + VIR_SCALAR_ARR_MAX * 2u) : 0u) + 16u;
+    uint32_t cap = 16u + extra_cnt * 2u;
+    for (uint32_t pi = 0; pi < fn->param_count; ++pi) {
+        uint32_t lid = fn->params[pi].local_id;
+        cap += 4u + ((lid < lc && vals) ? vir_val_sub_cap(&vals[lid]) : 0u);
+        if (post_syms && post_syms[pi])
+            cap += 4u + ((lid < lc && post_vals) ? vir_val_sub_cap(&post_vals[lid]) : 0u);
+    }
+    if (vals) {
+        for (uint32_t li = 0; li < lc; ++li)
+            cap += 2u + vir_val_sub_cap(&vals[li]);
+    }
+    if (has_ret)
+        cap += 8u + (ret_val ? vir_val_sub_cap(ret_val) * 2u : 0u);
     DxVar *vars = arena_alloc(arena, sizeof(*vars) * cap);
     DxSubst *subs = arena_alloc(arena, sizeof(*subs) * cap);
     uint32_t vc = 0, sc = 0;
@@ -60,11 +71,11 @@ int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
         vars[vc++] = (DxVar){ .name = fn->params[pi].name, .sort = ds, .mir_type = fn->params[pi].type };
         uint32_t lid = fn->params[pi].local_id;
         if (lid < lc && vals && vals[lid].valid)
-            vir_bind_val_subs(arena, fn->params[pi].name, &vals[lid], fn->params[pi].type, force_int, subs, &sc);
+            vir_bind_val_subs(arena, mod, fn->params[pi].name, &vals[lid], fn->params[pi].type, force_int, subs, &sc);
         if (post_syms && post_syms[pi]) {
             const char *pnm = vir_fmt(arena, "post_%s", fn->params[pi].name);
             if (post_vals && lid < lc && post_vals[lid].valid) {
-                vir_bind_val_subs(arena, pnm, &post_vals[lid], fn->params[pi].type, force_int, subs, &sc);
+                vir_bind_val_subs(arena, mod, pnm, &post_vals[lid], fn->params[pi].type, force_int, subs, &sc);
             } else {
                 DxNode *nd = arena_alloc(arena, sizeof(*nd));
                 memset(nd, 0, sizeof(*nd));
@@ -76,15 +87,20 @@ int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
     if (vals) {
         for (uint32_t li = 0; li < lc; ++li) {
             const MirLocal *loc = &fn->locals[li];
-            if (!include_all_locals && !loc->is_global) continue;
-            if (!loc->name || loc->is_temp || !vals[li].valid) continue;
+            int is_extra = 0;
+            for (uint32_t ei = 0; ei < extra_cnt; ++ei)
+                if (extra_lids[ei] == li) { is_extra = 1; break; }
+            if (!is_extra) {
+                if (!include_all_locals && !loc->is_global) continue;
+                if (!loc->name || loc->is_temp || !vals[li].valid) continue;
+            } else if (!loc->name || !vals[li].valid) continue;
             int dup = 0;
             for (uint32_t k = 0; k < vc; ++k) if (!strcmp(vars[k].name, loc->name)) { dup = 1; break; }
             if (dup) continue;
             DxSort ds;
             if (!dx_sort_from_mir_type(loc->type, force_int, &ds)) continue;
             vars[vc++] = (DxVar){ .name = loc->name, .sort = ds, .mir_type = loc->type };
-            vir_bind_val_subs(arena, loc->name, &vals[li], loc->type, force_int, subs, &sc);
+            vir_bind_val_subs(arena, mod, loc->name, &vals[li], loc->type, force_int, subs, &sc);
         }
     }
     const MirType *eff_ret = ret_ty_override ? ret_ty_override : fn->ret_type;
@@ -99,8 +115,8 @@ int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
             if (!p_has_ret) vars[vc++] = (DxVar){ .name = "ret", .sort = rs, .mir_type = eff_ret };
             vars[vc++] = (DxVar){ .name = "return", .sort = rs, .mir_type = eff_ret };
             if (ret_val && ret_val->valid) {
-                if (!p_has_ret) vir_bind_val_subs(arena, "ret", ret_val, eff_ret, force_int, subs, &sc);
-                vir_bind_val_subs(arena, "return", ret_val, eff_ret, force_int, subs, &sc);
+                if (!p_has_ret) vir_bind_val_subs(arena, mod, "ret", ret_val, eff_ret, force_int, subs, &sc);
+                vir_bind_val_subs(arena, mod, "return", ret_val, eff_ret, force_int, subs, &sc);
             } else {
                 DxNode *nd = arena_alloc(arena, sizeof(*nd));
                 memset(nd, 0, sizeof(*nd));
@@ -113,6 +129,30 @@ int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
     *vars_out = vars; *vc_out = vc;
     *subs_out = subs; *sc_out = sc;
     return 1;
+}
+
+int build_env_subst_loop(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                         const VirLoop *lp, VirArithMode mode,
+                         DxVar **vars_out, uint32_t *vc_out,
+                         DxSubst **subs_out, uint32_t *sc_out) {
+    return build_env_subst_impl(arena, lp && lp->in_loop ? NULL : NULL, fn, vals, 1,
+                                lp ? lp->synth_var_lids : NULL, lp ? lp->synth_var_count : 0,
+                                NULL, 0, NULL, NULL, NULL, NULL, mode, vars_out, vc_out, subs_out, sc_out);
+}
+
+int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                            int include_all_locals,
+                            const char *ret_sym, int has_ret,
+                            const VirVal *ret_val,
+                            const MirType *ret_ty_override,
+                            const char *const *post_syms,
+                            const VirVal *post_vals,
+                            VirArithMode mode,
+                            DxVar **vars_out, uint32_t *vc_out,
+                            DxSubst **subs_out, uint32_t *sc_out) {
+    return build_env_subst_impl(arena, NULL, fn, vals, include_all_locals, NULL, 0,
+                                ret_sym, has_ret, ret_val, ret_ty_override,
+                                post_syms, post_vals, mode, vars_out, vc_out, subs_out, sc_out);
 }
 
 int build_env_subst_res(Arena *arena, const MirFunc *fn, const VirVal *vals,
@@ -166,18 +206,23 @@ char *vir_dx_to_str(Arena *arena, const DxNode *n, const DxSubst *subs, uint32_t
 
 /* Measure expression lifted to signed 66-bit BV (in BV mode) or Int (in MATH_INT mode)
  * so unsigned u64 differences never wrap. */
-char *vir_dx_to_measure_str(Arena *arena, VirArithMode mode,
-                                   const DxNode *n, const DxSubst *subs, uint32_t sc) {
+char *vir_dx_to_measure_str_w(Arena *arena, VirArithMode mode, uint32_t mw,
+                              const DxNode *n, const DxSubst *subs, uint32_t sc) {
     if (mode == VIR_ARITH_MATH_INT) return vir_dx_to_str(arena, n, subs, sc);
     char *buf = NULL;
     size_t sz = 0;
     FILE *f = open_memstream(&buf, &sz);
-    if (!f) return arena_strdup(arena, "(_ bv0 66)");
-    dx_emit_smt_measure66(f, n, "v_", subs, sc);
+    if (!f) return vir_fmt(arena, "(_ bv0 %u)", mw);
+    dx_emit_smt_measure_w(f, n, mw, "v_", subs, sc);
     fclose(f);
     char *res = arena_strdup(arena, buf);
     free(buf);
     return res;
+}
+
+char *vir_dx_to_measure_str(Arena *arena, VirArithMode mode,
+                                   const DxNode *n, const DxSubst *subs, uint32_t sc) {
+    return vir_dx_to_measure_str_w(arena, mode, 66u, n, subs, sc);
 }
 
 const char *measure_ge0(Arena *arena, VirArithMode mode, const char *m) {

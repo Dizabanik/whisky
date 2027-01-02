@@ -145,6 +145,9 @@ int dx_forall_is_well_placed(const DxNode *n);
 /* Check whether a node contains an `exists` in a positive top-level/&&/|| position. */
 int dx_exists_is_well_placed(const DxNode *n);
 
+/* Return 1 iff a delta-expression AST can be evaluated directly at runtime. */
+int dx_node_runtime_evaluable(const DxNode *n, int depth);
+
 /* Skolemize top-level positive `exists(i in lo..hi) body` assumption(s) into fresh witnesses. */
 int dx_skolemize_exists_assume(Arena *arena, const DxNode *n,
                                const char *var_prefix,
@@ -229,6 +232,8 @@ void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_pre
  * measures without unsigned/signed wraparound on `+`/`-`. */
 void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
                            const DxSubst *substs, uint32_t subst_count);
+void dx_emit_smt_measure_w(FILE *f, const DxNode *n, uint32_t mwidth, const char *var_prefix,
+                           const DxSubst *substs, uint32_t subst_count);
 
 /* Collect every variable/field reference name (`DX_VAR.name` or `DX_FIELD.flat_sym`) in `n`. */
 void dx_collect_all_refs(const DxNode *n, const char **out_names,
@@ -263,6 +268,7 @@ uint32_t dx_lit_min_bits(uint64_t v);
 uint32_t dx_clamp_math_w(uint32_t w);
 int dx_expr_math_width_ok(const DxNode *n, uint32_t max_bits);
 int dx_measure_fits_66(const DxNode *n);
+int dx_measure_fits_130(const DxNode *n);
 DxSort dx_math_bv_sort(const DxNode *n);
 DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r);
 

@@ -263,8 +263,9 @@ static WkyGenesisStatus verify_genesis_func(Arena *arena, const MirModule *mod,
     const WkyGenesisSpec *fs = matches ? spec : NULL;
     int use_int = (fs && fs->use_math_int) ? 1 : 0;
 
-    DxVar pvars[16], qvars[17];
-    uint32_t pc = fn->param_count < 16 ? fn->param_count : 16;
+    uint32_t pc = fn->param_count;
+    DxVar *pvars = pc ? arena_alloc(arena, sizeof(*pvars) * pc) : NULL;
+    DxVar *qvars = arena_alloc(arena, sizeof(*qvars) * (pc + 1u));
     for (uint32_t i = 0; i < pc; ++i) {
         DxSort s;
         if (!dx_sort_from_mir_type(fn->params[i].type, use_int, &s)) {
@@ -281,7 +282,7 @@ static WkyGenesisStatus verify_genesis_func(Arena *arena, const MirModule *mod,
             return WKY_GENESIS_REJECTED;
         }
     }
-    memcpy(qvars, pvars, sizeof(DxVar) * pc);
+    if (pc) memcpy(qvars, pvars, sizeof(DxVar) * pc);
     qvars[pc] = (DxVar){ .name = "ret", .sort = ret_s, .mir_type = fn->ret_type };
 
     const char *req_s = fn->requires_expr ? fn->requires_expr : "true";

@@ -448,11 +448,10 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 dx_fail(dp, msg);
                 return NULL;
             }
-            char flat[256];
-            if (is_post) snprintf(flat, sizeof(flat), "post_%s", tident);
-            else snprintf(flat, sizeof(flat), "%s", tident);
+            char *flat = is_post ? arena_alloc(dp->arena, strlen(tident) + 6u) : arena_strdup(dp->arena, tident);
+            if (is_post) sprintf(flat, "post_%s", tident);
             DxNode *n = dx_new(dp, DX_VAR);
-            n->name = arena_strdup(dp->arena, flat);
+            n->name = flat;
             n->is_post = is_post;
             n->sort = dv->sort;
             n->mir_type = dv->mir_type;
@@ -466,8 +465,12 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 memcpy(fn, fs, fl);
                 fn[fl] = '\0';
                 size_t cur_len = strlen(flat);
-                if (cur_len + 2 + fl < sizeof(flat))
-                    snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
+                char *nflat = arena_alloc(dp->arena, cur_len + 2u + fl + 1u);
+                memcpy(nflat, flat, cur_len);
+                nflat[cur_len] = '_';
+                nflat[cur_len + 1] = '_';
+                memcpy(nflat + cur_len + 2, fn, fl + 1u);
+                flat = nflat;
                 const MirType *ft = resolve_field_type(dp->mod, n->mir_type, fn);
                 DxNode *proj = dx_new(dp, DX_FIELD);
                 proj->lhs = n;
@@ -526,8 +529,12 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 memcpy(fn, fs, fl);
                 fn[fl] = '\0';
                 size_t cur_len = strlen(flat);
-                if (cur_len + 2 + fl < sizeof(flat))
-                    snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
+                char *nflat = arena_alloc(dp->arena, cur_len + 2u + fl + 1u);
+                memcpy(nflat, flat, cur_len);
+                nflat[cur_len] = '_';
+                nflat[cur_len + 1] = '_';
+                memcpy(nflat + cur_len + 2, fn, fl + 1u);
+                flat = nflat;
                 const MirType *ft = resolve_field_type(dp->mod, n->mir_type, fn);
                 DxNode *proj = dx_new(dp, DX_FIELD);
                 proj->lhs = n;
@@ -586,7 +593,7 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 break;
             }
         }
-        char flat[256];
+        char *flat = NULL;
         if (!matched_active) {
             const DxVar *dv = NULL;
             if (!strcmp(ident, "return")) {
@@ -684,10 +691,10 @@ static DxNode *dx_parse_primary(DxParser *dp) {
             }
             n->sort = dv->sort;
             n->mir_type = dv->mir_type;
-            snprintf(flat, sizeof(flat), "%s", n->name);
+            flat = arena_strdup(dp->arena, n->name);
         } else {
             const char *base_nm = n->flat_sym ? n->flat_sym : (n->name ? n->name : ident);
-            snprintf(flat, sizeof(flat), "%s", base_nm);
+            flat = arena_strdup(dp->arena, base_nm);
         }
         while (dx_match(dp, ".")) {
             dx_skip_ws(dp);
@@ -752,13 +759,17 @@ static DxNode *dx_parse_primary(DxParser *dp) {
                 return NULL;
             }
             size_t cur_len = strlen(flat);
-            if (cur_len + 2 + fl < sizeof(flat))
-                snprintf(flat + cur_len, sizeof(flat) - cur_len, "__%s", fn);
+            char *nflat = arena_alloc(dp->arena, cur_len + 2u + fl + 1u);
+            memcpy(nflat, flat, cur_len);
+            nflat[cur_len] = '_';
+            nflat[cur_len + 1] = '_';
+            memcpy(nflat + cur_len + 2, fn, fl + 1u);
+            flat = nflat;
             const MirType *ft = resolve_field_type(dp->mod, n->mir_type, fn);
             DxNode *proj = dx_new(dp, DX_FIELD);
             proj->lhs = n;
             proj->field = fn;
-            proj->flat_sym = arena_strdup(dp->arena, flat);
+            proj->flat_sym = flat;
             proj->mir_type = ft;
             if (ft && dx_sort_from_mir_type(ft, dp->force_math_int, &proj->sort)) {
                 /* exact field sort */
@@ -1796,23 +1807,27 @@ int dx_measure_fits_66(const DxNode *n) {
     return dx_measure_bits(n) <= 66u;
 }
 
-void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
+int dx_measure_fits_130(const DxNode *n) {
+    return dx_measure_bits(n) <= 130u;
+}
+
+void dx_emit_smt_measure_w(FILE *f, const DxNode *n, uint32_t mwidth, const char *var_prefix,
                            const DxSubst *substs, uint32_t subst_count) {
-    if (!n) { fputs("(_ bv0 66)", f); return; }
+    if (!n) { fprintf(f, "(_ bv0 %u)", mwidth); return; }
     if (n->kind == DX_INT) {
         if (!n->has_uval_hi) {
-            fprintf(f, "(_ bv%llu 66)", (unsigned long long)n->uval);
+            fprintf(f, "(_ bv%llu %u)", (unsigned long long)n->uval, mwidth);
         } else {
             unsigned __int128 uv = (((unsigned __int128)n->uval_hi) << 64) |
                                    (unsigned __int128)n->uval;
-            unsigned __int128 mask66 = (((unsigned __int128)1) << 66) - 1u;
-            unsigned __int128 v = uv & mask66;
+            unsigned __int128 v = (mwidth >= 128u) ? uv
+                                                   : (uv & ((((unsigned __int128)1) << mwidth) - 1u));
             char buf[48];
             char *p = buf + sizeof(buf) - 1;
             *p = '\0';
             if (v == 0) *--p = '0';
             else while (v > 0) { *--p = (char)('0' + (v % 10u)); v /= 10u; }
-            fprintf(f, "(_ bv%s 66)", p);
+            fprintf(f, "(_ bv%s %u)", p, mwidth);
         }
         return;
     }
@@ -1820,35 +1835,40 @@ void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
         fputs("(ite ", f);
         dx_emit_smt(f, n->cond, var_prefix, substs, subst_count);
         fputc(' ', f);
-        dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
+        dx_emit_smt_measure_w(f, n->lhs, mwidth, var_prefix, substs, subst_count);
         fputc(' ', f);
-        dx_emit_smt_measure66(f, n->rhs, var_prefix, substs, subst_count);
+        dx_emit_smt_measure_w(f, n->rhs, mwidth, var_prefix, substs, subst_count);
         fputc(')', f);
         return;
     }
     if (n->kind == DX_UNOP && n->op == DOP_NEG) {
         fputs("(bvneg ", f);
-        dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
+        dx_emit_smt_measure_w(f, n->lhs, mwidth, var_prefix, substs, subst_count);
         fputc(')', f);
         return;
     }
     if (n->kind == DX_BINOP && (n->op == DOP_ADD || n->op == DOP_SUB)) {
         fprintf(f, "(%s ", n->op == DOP_ADD ? "bvadd" : "bvsub");
-        dx_emit_smt_measure66(f, n->lhs, var_prefix, substs, subst_count);
+        dx_emit_smt_measure_w(f, n->lhs, mwidth, var_prefix, substs, subst_count);
         fputc(' ', f);
-        dx_emit_smt_measure66(f, n->rhs, var_prefix, substs, subst_count);
+        dx_emit_smt_measure_w(f, n->rhs, mwidth, var_prefix, substs, subst_count);
         fputc(')', f);
         return;
     }
     DxSort s = effective_sort(n);
-    if (s.kind == DX_SORT_BV && s.width > 0 && s.width < 66) {
-        uint32_t diff = 66u - s.width;
+    if (s.kind == DX_SORT_BV && s.width > 0 && s.width < mwidth) {
+        uint32_t diff = mwidth - s.width;
         fprintf(f, "((_ %s %u) ", s.is_signed ? "sign_extend" : "zero_extend", diff);
         dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, 1);
         fputc(')', f);
         return;
     }
     dx_emit_smt_ex(f, n, var_prefix, substs, subst_count, 1);
+}
+
+void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
+                           const DxSubst *substs, uint32_t subst_count) {
+    dx_emit_smt_measure_w(f, n, 66u, var_prefix, substs, subst_count);
 }
 
 void dx_collect_all_refs(const DxNode *n, const char **out_names,
@@ -1869,5 +1889,53 @@ void dx_collect_all_refs(const DxNode *n, const char **out_names,
     dx_collect_all_refs(n->cond, out_names, count, max);
     dx_collect_all_refs(n->lhs, out_names, count, max);
     dx_collect_all_refs(n->rhs, out_names, count, max);
+}
+
+int dx_node_runtime_evaluable(const DxNode *n, int depth) {
+    if (!n || depth > 64) return 0;
+    if (n->is_post) return 0;
+    if (n->sort.kind == DX_SORT_BV && !n->is_wrap && dx_math_bv_sort(n).width >= 512u)
+        return 0;
+    switch (n->kind) {
+    case DX_BOOL:
+    case DX_INT:
+    case DX_VAR:
+        return 1;
+    case DX_FIELD:
+        return dx_node_runtime_evaluable(n->lhs, depth + 1);
+    case DX_INDEX:
+    case DX_FORALL:
+    case DX_EXISTS:
+    case DX_SEQ_EMPTY:
+    case DX_SEQ_CONTENTS:
+    case DX_SEQ_LEN:
+    case DX_SEQ_SLICE:
+    case DX_SEQ_CONCAT:
+    case DX_SEQ_PUSH:
+        return 0;
+    case DX_ITE:
+        return dx_node_runtime_evaluable(n->cond, depth + 1) &&
+               dx_node_runtime_evaluable(n->lhs, depth + 1) &&
+               dx_node_runtime_evaluable(n->rhs, depth + 1);
+    case DX_CAST:
+        if (n->sort.kind == DX_SORT_INT || (n->sort.kind == DX_SORT_BV && n->sort.width > 128u))
+            return 0;
+        return dx_node_runtime_evaluable(n->lhs, depth + 1);
+    case DX_UNOP:
+        return dx_node_runtime_evaluable(n->lhs, depth + 1);
+    case DX_BINOP:
+        if (!n->is_wrap && n->op >= DOP_EQ && n->op <= DOP_GE &&
+            n->lhs && n->rhs &&
+            (n->lhs->sort.kind == DX_SORT_BV || n->rhs->sort.kind == DX_SORT_BV) &&
+            dx_math_cmp_sort(n->lhs, n->rhs).width >= 512u)
+            return 0;
+        if (!n->is_wrap && (n->op == DOP_DIV || n->op == DOP_MOD || n->op == DOP_MUL)) {
+            DxSort ms = dx_math_bv_sort(n);
+            if (ms.kind == DX_SORT_BV && ms.width > 128u) return 0;
+        }
+        return dx_node_runtime_evaluable(n->lhs, depth + 1) &&
+               dx_node_runtime_evaluable(n->rhs, depth + 1);
+    }
+    return 0;
 }
 

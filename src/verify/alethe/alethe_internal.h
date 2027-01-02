@@ -61,7 +61,7 @@ typedef struct {
     SmtCmdKind kind;
     const char *start;
     size_t len;
-    char name[128];
+    char name[256];
     const char *args_start;
     size_t args_len;
     const char *sort_start;
@@ -77,14 +77,14 @@ typedef struct {
 } SmtCmdVec;
 typedef struct {
     int dom; /* 1=bv_u, 2=bv_s, 3=int */
-    char lhs[96];
-    char rhs[96];
+    char lhs[192];
+    char rhs[192];
     const char *expr;
     size_t len;
 } OrderFact;
 typedef struct {
-    char lhs[96];
-    char rhs[96];
+    char lhs[192];
+    char rhs[192];
 } EqFact;
 typedef struct {
     OrderFact *orders;
@@ -110,13 +110,13 @@ typedef struct {
     uint32_t sbits;      /* exact signed range fit: [-2^(sbits-1), 2^(sbits-1)-1]; 0 = unknown/width */
 } B2ISort;
 typedef struct {
-    char name[128];
+    char name[256];
     B2ISort sort;
     const char *raw_body;
     size_t raw_body_len;
 } B2ISym;
 typedef struct {
-    char name[128];
+    char name[256];
     B2ISort *arg_sorts;
     uint32_t nargs;
     B2ISort ret_sort;

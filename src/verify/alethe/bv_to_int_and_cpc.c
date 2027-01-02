@@ -107,7 +107,7 @@ static void b2i_choose_prefix(B2ICtx *ctx, const char *src) {
 
 static int b2i_parse_sort(B2ICtx *ctx, const char *s, size_t len, int depth, B2ISort *out) {
     memset(out, 0, sizeof(*out));
-    if (depth > 8) return 0;
+    if (depth > 64) return 0;
     while (len && isspace((unsigned char)*s)) { s++; len--; }
     while (len && isspace((unsigned char)s[len - 1])) len--;
     if (len == 4 && !memcmp(s, "Bool", 4)) {
@@ -398,7 +398,7 @@ static char *b2i_fmt_const(const B2ICtx *ctx, unsigned __int128 v, uint32_t w) {
 }
 
 static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2ISort *sort_out) {
-    if (!ctx->ok || depth > 64) { ctx->ok = 0; return NULL; }
+    if (!ctx->ok || depth > 256) { ctx->ok = 0; return NULL; }
     while (len && isspace((unsigned char)*s)) { s++; len--; }
     while (len && isspace((unsigned char)s[len - 1])) len--;
     if (len == 0) { ctx->ok = 0; return NULL; }
@@ -520,42 +520,54 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
         return b2i_fmt_const(ctx, v, w);
     }
 
-    /* Collect arguments. */
-    const char *asts[64];
-    size_t alens[64];
-    int na = 0;
+    /* Collect arguments dynamically (no fixed 64-arg limit). */
+    int acap = 16, na = 0;
+    const char **asts = malloc((size_t)acap * sizeof(*asts));
+    size_t *alens = malloc((size_t)acap * sizeof(*alens));
+    if (!asts || !alens) { free(asts); free(alens); free(buf); ctx->ok = 0; return NULL; }
     for (;;) {
         skip_ws_cmt(&q);
         if (!*q) break;
-        if (na >= 64) { free(buf); ctx->ok = 0; return NULL; }
+        if (na == acap) {
+            int ncap = acap * 2;
+            const char **na_p = realloc(asts, (size_t)ncap * sizeof(*asts));
+            size_t *nl_p = realloc(alens, (size_t)ncap * sizeof(*alens));
+            if (!na_p || !nl_p) { free(na_p ? na_p : asts); free(nl_p ? nl_p : alens); free(buf); ctx->ok = 0; return NULL; }
+            asts = na_p; alens = nl_p; acap = ncap;
+        }
         asts[na] = q;
-        if (!skip_sexpr(&q)) { free(buf); ctx->ok = 0; return NULL; }
+        if (!skip_sexpr(&q)) { free(asts); free(alens); free(buf); ctx->ok = 0; return NULL; }
         alens[na] = (size_t)(q - asts[na]);
         na++;
     }
     if (!strcmp(head, "=") && na == 2) {
         char *mopt = b2i_try_mul_no_ovf(ctx, asts[0], alens[0], asts[1], alens[1], depth, sort_out);
         if (mopt) {
+            free(asts); free(alens);
             free(buf);
             return mopt;
         }
-        if (!ctx->ok) { free(buf); return NULL; }
+        if (!ctx->ok) { free(asts); free(alens); free(buf); return NULL; }
     }
-    char *aes[64] = {0};
-    B2ISort ass[64];
+    char **aes = na ? calloc((size_t)na, sizeof(*aes)) : NULL;
+    B2ISort *ass = na ? calloc((size_t)na, sizeof(*ass)) : NULL;
+    if (na && (!aes || !ass)) { free(aes); free(ass); free(asts); free(alens); free(buf); ctx->ok = 0; return NULL; }
     for (int i = 0; i < na; ++i) {
         aes[i] = b2i_tr_expr(ctx, asts[i], alens[i], depth + 1, &ass[i]);
         if (!aes[i] || !ctx->ok) {
             for (int j = 0; j <= i; ++j) free(aes[j]);
+            free(aes); free(ass); free(asts); free(alens);
             free(buf); ctx->ok = 0; return NULL;
         }
     }
+    free(asts); free(alens);
     free(buf);
 
     char *out = NULL; size_t osz = 0;
     FILE *f = open_memstream(&out, &osz);
     if (!f) {
         for (int i = 0; i < na; ++i) free(aes[i]);
+        free(aes); free(ass);
         ctx->ok = 0; return NULL;
     }
 
@@ -859,6 +871,7 @@ static char *b2i_tr_expr(B2ICtx *ctx, const char *s, size_t len, int depth, B2IS
     }
 
     for (int i = 0; i < na; ++i) free(aes[i]);
+    free(aes); free(ass);
     fclose(f);
     if (!ok) { free(out); ctx->ok = 0; return NULL; }
     if (((!strcmp(head, "select")) || uf) && sort_out->kind == B2IS_BV) {
@@ -1019,7 +1032,7 @@ static char *smt_bv_to_int_exact(const char *src) {
     }
     fclose(bf);
     free(cmds.items);
-    if (!ctx.ok || !is_qfbv || !saw_check_sat || bsz > 262144u) {
+    if (!ctx.ok || !is_qfbv || !saw_check_sat || bsz > 4u * 1024u * 1024u) {
         b2i_ctx_free(&ctx);
         free(body);
         return NULL;

@@ -17,7 +17,7 @@ static char *trim_ws(char *s) {
 }
 
 static int parse_lambda_or_expr(Arena *arena, char *raw,
-                                const char **params, uint32_t *pcount,
+                                const char ***params, uint32_t *pcount, uint32_t *pcap,
                                 const char **expr_out) {
     raw = trim_ws(raw);
     *pcount = 0;
@@ -31,12 +31,19 @@ static int parse_lambda_or_expr(Arena *arena, char *raw,
             if (!*p) break;
             char *s = p;
             while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
-            if (p == s || *pcount >= 16) return 0;
+            if (p == s) return 0;
+            if (*pcount == *pcap) {
+                uint32_t nc = *pcap ? (*pcap * 2u) : 16u;
+                const char **np = arena_alloc(arena, sizeof(*np) * nc);
+                if (*pcount) memcpy(np, *params, sizeof(*np) * (*pcount));
+                *params = np;
+                *pcap = nc;
+            }
             size_t len = (size_t)(p - s);
             char *nm = arena_alloc(arena, len + 1);
             memcpy(nm, s, len);
             nm[len] = '\0';
-            params[(*pcount)++] = nm;
+            (*params)[(*pcount)++] = nm;
         }
         raw = trim_ws(end + 1);
     }
@@ -48,6 +55,24 @@ static int parse_lambda_or_expr(Arena *arena, char *raw,
     return 1;
 }
 
+static char *find_top_level_comma(char *s) {
+    int pdepth = 0, bdepth = 0, in_str = 0;
+    for (char *p = s; *p; ++p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) { p++; continue; }
+            if (*p == '"') in_str = 0;
+            continue;
+        }
+        if (*p == '"') in_str = 1;
+        else if (*p == '(') pdepth++;
+        else if (*p == ')' && pdepth > 0) pdepth--;
+        else if (*p == '[') bdepth++;
+        else if (*p == ']' && bdepth > 0) bdepth--;
+        else if (*p == ',' && pdepth == 0 && bdepth == 0) return p;
+    }
+    return NULL;
+}
+
 static int parse_embed_list(Arena *arena, char *raw, WkyDeltaSpec *out,
                             char *err_buf, size_t err_cap) {
     raw = trim_ws(raw);
@@ -55,7 +80,7 @@ static int parse_embed_list(Arena *arena, char *raw, WkyDeltaSpec *out,
     if (elen && raw[elen - 1] == ';') raw[--elen] = '\0';
     char *cur = raw;
     while (*cur) {
-        char *comma = strchr(cur, ',');
+        char *comma = find_top_level_comma(cur);
         if (comma) *comma = '\0';
         char *item = trim_ws(cur);
         if (!*item) {
@@ -86,9 +111,17 @@ static int parse_embed_list(Arena *arena, char *raw, WkyDeltaSpec *out,
                 return 0;
             }
         }
-        if (out->embed_count >= 16) {
-            snprintf(err_buf, err_cap, "too many embed mappings (max 16)");
-            return 0;
+        if (out->embed_count == out->embed_cap) {
+            uint32_t nc = out->embed_cap ? (out->embed_cap * 2u) : 16u;
+            const char **nn = arena_alloc(arena, sizeof(*nn) * nc);
+            const char **ne = arena_alloc(arena, sizeof(*ne) * nc);
+            if (out->embed_count) {
+                memcpy(nn, out->embed_names, sizeof(*nn) * out->embed_count);
+                memcpy(ne, out->embed_exprs, sizeof(*ne) * out->embed_count);
+            }
+            out->embed_names = nn;
+            out->embed_exprs = ne;
+            out->embed_cap = nc;
         }
         out->embed_names[out->embed_count] = arena_strdup(arena, nm);
         out->embed_exprs[out->embed_count] = arena_strdup(arena, ex);
@@ -137,28 +170,28 @@ int wky_delta_parse_file(Arena *arena, const char *path, WkyDeltaSpec *out,
                 ok = 0;
             }
         } else if (!strcmp(key, "drop_inputs")) {
-            if (!parse_lambda_or_expr(arena, val, out->drop_params, &out->drop_param_count, &out->drop_expr)) {
+            if (!parse_lambda_or_expr(arena, val, &out->drop_params, &out->drop_param_count, &out->drop_param_cap, &out->drop_expr)) {
                 snprintf(err_buf, err_cap, "malformed drop_inputs clause");
                 ok = 0;
             }
         } else if (!strcmp(key, "drop_instances")) {
             if (out->drop_instances_expr ||
-                !parse_lambda_or_expr(arena, val, out->instance_params,
-                                      &out->instance_param_count, &out->drop_instances_expr)) {
+                !parse_lambda_or_expr(arena, val, &out->instance_params,
+                                      &out->instance_param_count, &out->instance_param_cap, &out->drop_instances_expr)) {
                 snprintf(err_buf, err_cap, "malformed or duplicate drop_instances clause");
                 ok = 0;
             }
         } else if (!strcmp(key, "relax_outputs")) {
-            if (!parse_lambda_or_expr(arena, val, out->relax_params, &out->relax_param_count, &out->relax_expr)) {
+            if (!parse_lambda_or_expr(arena, val, &out->relax_params, &out->relax_param_count, &out->relax_param_cap, &out->relax_expr)) {
                 snprintf(err_buf, err_cap, "malformed relax_outputs clause");
                 ok = 0;
             }
         } else if (!strcmp(key, "embed")) {
             if (!parse_embed_list(arena, val, out, err_buf, err_cap)) ok = 0;
         } else if (!strcmp(key, "project")) {
-            const char *dummy_params[16];
-            uint32_t dummy_cnt = 0;
-            if (!parse_lambda_or_expr(arena, val, dummy_params, &dummy_cnt, &out->project_expr)) {
+            const char **dummy_params = NULL;
+            uint32_t dummy_cnt = 0, dummy_cap = 0;
+            if (!parse_lambda_or_expr(arena, val, &dummy_params, &dummy_cnt, &dummy_cap, &out->project_expr)) {
                 snprintf(err_buf, err_cap, "malformed project clause");
                 ok = 0;
             }
@@ -569,10 +602,11 @@ static void print_delta_card(FILE *out, const char *anchor_label, const MirFunc 
     fprintf(out, "╚══════════════════════════════════════════════════════════════════════╝\n");
 }
 
-static int build_param_vars(const MirFunc *fn, int use_math_int,
-                            DxVar out_vars[16], uint32_t *out_pc,
+static int build_param_vars(Arena *arena, const MirFunc *fn, int use_math_int,
+                            DxVar **out_vars, uint32_t *out_pc,
                             char *err_buf, size_t err_cap) {
-    uint32_t pc = fn->param_count < 16 ? fn->param_count : 16;
+    uint32_t pc = fn->param_count;
+    DxVar *vars = arena_alloc(arena, sizeof(*vars) * (pc + 1u));
     for (uint32_t i = 0; i < pc; ++i) {
         DxSort s;
         if (!dx_sort_from_mir_type(fn->params[i].type, use_math_int, &s)) {
@@ -580,12 +614,13 @@ static int build_param_vars(const MirFunc *fn, int use_math_int,
                      fn->name, fn->params[i].name);
             return 0;
         }
-        out_vars[i] = (DxVar){
+        vars[i] = (DxVar){
             .name = fn->params[i].name,
             .sort = s,
             .mir_type = fn->params[i].type
         };
     }
+    *out_vars = vars;
     *out_pc = pc;
     return 1;
 }
@@ -933,11 +968,11 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         const WkyDeltaSpec *fd = matches_delta ? delta : NULL;
         int use_math_int = (fd && fd->use_math_int) ? 1 : 0;
 
-        /* Build typed variable environments for old and new boundaries. */
-        DxVar old_vars[17], new_vars[17];
+        /* Build typed variable environments for old and new boundaries (arbitrary arity). */
+        DxVar *old_vars = NULL, *new_vars = NULL;
         uint32_t old_pc = 0, new_pc = 0;
-        if (!build_param_vars(old_f, use_math_int, old_vars, &old_pc, err_buf, err_cap) ||
-            !build_param_vars(new_f, use_math_int, new_vars, &new_pc, err_buf, err_cap)) {
+        if (!build_param_vars(arena, old_f, use_math_int, &old_vars, &old_pc, err_buf, err_cap) ||
+            !build_param_vars(arena, new_f, use_math_int, &new_vars, &new_pc, err_buf, err_cap)) {
             return WKY_DELTA_REJECTED;
         }
 
@@ -1002,7 +1037,7 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         }
 
         /* Parse embed mappings (if supplied). */
-        DxSubst embed_substs[16];
+        DxSubst *embed_substs = new_pc ? arena_alloc(arena, sizeof(*embed_substs) * new_pc) : NULL;
         uint32_t embed_cnt = 0;
         if (has_embed) {
             for (uint32_t j = 0; j < new_pc; ++j) {
@@ -1076,15 +1111,17 @@ WkyDeltaStatus wky_delta_verify_anchor(Arena *arena,
         }
 
         /* Add `ret` for postcondition/relax_outputs/project environments. */
-        DxVar old_qvars[17], new_qvars[17], ret_only_vars[1];
-        memcpy(old_qvars, old_vars, sizeof(DxVar) * old_pc);
+        DxVar *old_qvars = arena_alloc(arena, sizeof(*old_qvars) * (old_pc + 1u));
+        DxVar *new_qvars = arena_alloc(arena, sizeof(*new_qvars) * (new_pc + 1u));
+        DxVar ret_only_vars[1];
+        if (old_pc) memcpy(old_qvars, old_vars, sizeof(DxVar) * old_pc);
         old_qvars[old_pc] = (DxVar){ .name = "ret", .sort = old_ret_s, .mir_type = old_f->ret_type };
-        memcpy(new_qvars, new_vars, sizeof(DxVar) * new_pc);
+        if (new_pc) memcpy(new_qvars, new_vars, sizeof(DxVar) * new_pc);
         new_qvars[new_pc] = (DxVar){ .name = "ret", .sort = new_ret_s, .mir_type = new_f->ret_type };
         ret_only_vars[0] = (DxVar){ .name = "ret", .sort = new_ret_s, .mir_type = new_f->ret_type };
 
-        DxVar delta_qvars[17];
-        memcpy(delta_qvars, old_vars, sizeof(DxVar) * old_pc);
+        DxVar *delta_qvars = arena_alloc(arena, sizeof(*delta_qvars) * (old_pc + 1u));
+        if (old_pc) memcpy(delta_qvars, old_vars, sizeof(DxVar) * old_pc);
         delta_qvars[old_pc] = (DxVar){ .name = "ret", .sort = new_ret_s, .mir_type = new_f->ret_type };
 
         const char *p_old_s = old_f->requires_expr ? old_f->requires_expr : "true";

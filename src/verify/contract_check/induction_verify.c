@@ -1875,9 +1875,9 @@ int mir_func_has_nested_recursion(const MirFunc *fn, const ContractCallGraph *cg
     unsigned char *tainted = calloc(lc, 1);
     if (!tainted) return 0;
     int nested = 0;
-    /* Bounded fixed-point def-use propagation of locals derived from calls in the same SCC. */
-    for (int iter = 0; iter < 8 && !nested; ++iter) {
-        int changed = 0;
+    /* Monotone fixed-point def-use propagation of locals derived from calls in the same SCC. */
+    for (int changed = 1; changed && !nested; ) {
+        changed = 0;
         for (uint32_t bi = 0; bi < fn->block_count && !nested; ++bi) {
             const MirBlock *blk = &fn->blocks[bi];
             for (uint32_t ii = 0; ii < blk->inst_count; ++ii) {

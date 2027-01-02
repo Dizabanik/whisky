@@ -98,10 +98,11 @@ void vir_compute_vc_cache_key(Arena *arena,
             WKY_CPC_TREE_SHA256,
             mode == VIR_ARITH_MATH_INT ? "math_int" : "bv",
             backend == VIR_BACKEND_Z3 ? "z3" : "cpc");
-    fprintf(f, "strict=%d\nrelease=%d\ndraft=%d\n",
+    fprintf(f, "strict=%d\nrelease=%d\ndraft=%d\neff_no_abort=%d\n",
             mod->strict_cert ? 1 : 0,
             mod->release_mode ? 1 : 0,
-            (mod->draft_mode || fn->assurance.is_draft) ? 1 : 0);
+            (mod->draft_mode || fn->assurance.is_draft) ? 1 : 0,
+            vir_func_eff_no_abort(mod, fn));
     fputs("---FUNC---\n", f);
     fputs(mir_print_func(arena, fn), f);
 
@@ -507,15 +508,18 @@ static int vir_has_quantifier(const char *s) {
     return 0;
 }
 
-static const char *vir_select_logic_lim(const VirFunc *vf, uint32_t dlim, const char *extra_pred) {
+static const char *vir_select_logic_lim(const VirFunc *vf, uint32_t dlim,
+                                        const char *path_cond, const char *extra_pred) {
     uint32_t n = dlim <= vf->decl_count ? dlim : vf->decl_count;
-    if (vir_has_bv_int_conv(extra_pred) || vir_has_quantifier(extra_pred)) return "ALL";
+    if (vir_has_bv_int_conv(path_cond) || vir_has_quantifier(path_cond) ||
+        vir_has_bv_int_conv(extra_pred) || vir_has_quantifier(extra_pred)) return "ALL";
     for (uint32_t i = 0; i < n; ++i)
         if (vir_has_bv_int_conv(vf->decls[i]) || vir_has_quantifier(vf->decls[i])) return "ALL";
     if (vf->mode != VIR_ARITH_MATH_INT)
         return vf->uses_arrays ? "QF_ABV" : "QF_BV";
     if (vf->uses_arrays) return "ALL";
-    if (extra_pred && (strstr(extra_pred, "(* ") || strstr(extra_pred, "(div ") || strstr(extra_pred, "(mod ")))
+    if ((path_cond && (strstr(path_cond, "(* ") || strstr(path_cond, "(div ") || strstr(path_cond, "(mod "))) ||
+        (extra_pred && (strstr(extra_pred, "(* ") || strstr(extra_pred, "(div ") || strstr(extra_pred, "(mod "))))
         return "QF_NIA";
     for (uint32_t i = 0; i < n; ++i) {
         const char *d = vf->decls[i];
@@ -526,7 +530,7 @@ static const char *vir_select_logic_lim(const VirFunc *vf, uint32_t dlim, const 
 }
 
 static const char *vir_select_logic(const VirFunc *vf, const char *extra_pred) {
-    return vir_select_logic_lim(vf, vf->decl_count, extra_pred);
+    return vir_select_logic_lim(vf, vf->decl_count, NULL, extra_pred);
 }
 
 static uint32_t vir_ob_dlim(const VirFunc *vf, const VirObligation *ob) {
@@ -542,7 +546,7 @@ char *vir_emit_smt2_obligation(Arena *arena, const VirFunc *vf, const VirObligat
     FILE *f = open_memstream(&buf, &sz);
     if (!f) return arena_strdup(arena, "");
     uint32_t dlim = vir_ob_dlim(vf, ob);
-    fprintf(f, "(set-logic %s)\n", vir_select_logic_lim(vf, dlim, ob->predicate));
+    fprintf(f, "(set-logic %s)\n", vir_select_logic_lim(vf, dlim, ob->path_cond, ob->predicate));
     for (uint32_t i = 0; i < dlim; ++i)
         fprintf(f, "%s\n", vf->decls[i]);
     fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n", ob->path_cond, ob->predicate);
@@ -559,7 +563,8 @@ static char *vir_emit_smt2_z3_batch(Arena *arena, const VirFunc *vf) {
     if (!f) return NULL;
     const char *logic = vir_select_logic(vf, NULL);
     for (uint32_t i = 0; i < vf->ob_count; ++i) {
-        if (vir_has_bv_int_conv(vf->obs[i].predicate) || vir_has_quantifier(vf->obs[i].predicate)) {
+        if (vir_has_bv_int_conv(vf->obs[i].path_cond) || vir_has_quantifier(vf->obs[i].path_cond) ||
+            vir_has_bv_int_conv(vf->obs[i].predicate) || vir_has_quantifier(vf->obs[i].predicate)) {
             logic = "ALL";
             break;
         }
@@ -588,7 +593,7 @@ static char *vir_emit_smt2_obligation_model(Arena *arena, const VirFunc *vf, con
     FILE *f = open_memstream(&buf, &sz);
     if (!f) return NULL;
     uint32_t dlim = vir_ob_dlim(vf, ob);
-    fprintf(f, "(set-logic %s)\n", vir_select_logic_lim(vf, dlim, ob->predicate));
+    fprintf(f, "(set-logic %s)\n", vir_select_logic_lim(vf, dlim, ob->path_cond, ob->predicate));
     for (uint32_t i = 0; i < dlim; ++i)
         fprintf(f, "%s\n", vf->decls[i]);
     fprintf(f, "(assert (and %s (not %s)))\n(check-sat)\n(get-model)\n",
@@ -788,18 +793,24 @@ int vir_verify_func_ex(Arena *arena,
                     free(dig_acc);
                     ob->status = VIR_OB_REFUTED;
                     char replay[512] = "";
+                    const char *ctx_p = ((ob->kind == VIR_OB_REQUIRES ||
+                                          ob->kind == VIR_OB_CAST_RANGE ||
+                                          (ob->kind == VIR_OB_BOUNDS && ob->operands_sig && strncmp(ob->operands_sig, "vec_", 4) == 0)) &&
+                                         ob->operands_sig && ob->operands_sig[0]) ? " [" : "";
+                    const char *ctx = ctx_p[0] ? ob->operands_sig : "";
+                    const char *ctx_s = ctx_p[0] ? "]" : "";
                     if (replay_fn && ce[0] && replay_fn(mod, fn->name, ce, replay, sizeof(replay)) > 0) {
                         snprintf(err_buf, err_cap,
-                                 "vir: [false_claim] obligation '%s' refuted (%s): %s",
-                                 ob->oid, replay, ob->predicate);
+                                 "vir: [false_claim] obligation '%s' refuted%s%s%s (%s): %s",
+                                 ob->oid, ctx_p, ctx, ctx_s, replay, ob->predicate);
                     } else if (ce[0]) {
                         snprintf(err_buf, err_cap,
-                                 "vir: [false_claim] obligation '%s' refuted (abstract model: %.280s): %s",
-                                 ob->oid, ce, ob->predicate);
+                                 "vir: [false_claim] obligation '%s' refuted%s%s%s (abstract model: %.280s): %s",
+                                 ob->oid, ctx_p, ctx, ctx_s, ce, ob->predicate);
                     } else {
                         snprintf(err_buf, err_cap,
-                                 "vir: [false_claim] obligation '%s' refuted: %s",
-                                 ob->oid, ob->predicate);
+                                 "vir: [false_claim] obligation '%s' refuted%s%s%s: %s",
+                                 ob->oid, ctx_p, ctx, ctx_s, ob->predicate);
                     }
                     if (out_vf) *out_vf = vf;
                     return 0;
@@ -844,8 +855,14 @@ int vir_verify_func_ex(Arena *arena,
                 memcpy(ob->proof_digest, batch[i].report.proof_sha256, 65);
             } else if (st == WKY_ALETHE_SAT) {
                 ob->status = VIR_OB_REFUTED;
-                snprintf(err_buf, err_cap, "vir: [false_claim] obligation '%s' refuted (abstract sat model): %s",
-                         ob->oid, ob->predicate);
+                const char *ctx_p = ((ob->kind == VIR_OB_REQUIRES ||
+                                      ob->kind == VIR_OB_CAST_RANGE ||
+                                      (ob->kind == VIR_OB_BOUNDS && ob->operands_sig && strncmp(ob->operands_sig, "vec_", 4) == 0)) &&
+                                     ob->operands_sig && ob->operands_sig[0]) ? " [" : "";
+                const char *ctx = ctx_p[0] ? ob->operands_sig : "";
+                const char *ctx_s = ctx_p[0] ? "]" : "";
+                snprintf(err_buf, err_cap, "vir: [false_claim] obligation '%s' refuted%s%s%s (abstract sat model): %s",
+                         ob->oid, ctx_p, ctx, ctx_s, ob->predicate);
                 free(batch); free(smts);
                 if (out_vf) *out_vf = vf;
                 return 0;

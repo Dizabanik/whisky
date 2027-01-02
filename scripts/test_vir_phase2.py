@@ -910,6 +910,8 @@ pub fn u32 add_ok(u32 a, u32 b) { return a + b; }
                    ["--vir-only", "--vir-backend=z3", f"--vc-cache-dir={cdir}", "--vc-cache-stats"])
     assert r1.returncode == 0 and "verified via Z3" in r1.stdout, (r1.stdout, r1.stderr)
     assert "vir-cache: hits=0 misses=2 writes=2 tampered=0" in r1.stdout, r1.stdout
+    r1_shards = sorted(cdir.glob("*.wvc_vir"))
+    assert len(r1_shards) == 2, r1_shards
 
     # 2. Warm unchanged run: hits == 2, misses == 0, writes == 0
     r2 = run_still(td, "v3_mod.wky", src_two,
@@ -958,7 +960,7 @@ pub fn u32 add_ok(u32 a, u32 b) { return a + b; }
             assert rw.returncode == 2, (wflags, rw.returncode, rw.stderr)
 
     # 8. Tampered shard AND symlink shard MUST fail closed!
-    shards = sorted(cdir.glob("*.wvc_vir"))
+    shards = r1_shards
     assert shards, "expected .wvc_vir cache shards"
     orig_bytes = shards[0].read_bytes()
     shards[0].write_bytes(orig_bytes.replace(b"depth_proved=0", b"depth_proved=1"))
@@ -987,6 +989,593 @@ pub fn u32 add_ok(u32 a, u32 b) { return a + b; }
     print("  [ok] Phase 3 VirSolverBackend (Z3 + replay, VC cache hit/miss/invalidation/tamper/symlink, CPC strict reject)")
 
 
+def test_vir_phase4_parity_and_caps(td: Path):
+    if not shutil.which("z3", path=ENV["PATH"]):
+        print("  [skip] z3 unavailable; skipping Phase 4 Vir parity tests")
+        return
+
+    # 1. Wave 4A: sc_snaps.base_sym regression — distinct subslices of same backing array must NOT equate count().
+    sc_src = """
+@no_abort
+pub fn bool bad_subslice_eq([]i32 s)
+    requires s.len >= 4
+    ensures return == true
+{
+    u64 a = s[0..2].count(7);
+    u64 b = s[2..4].count(7);
+    return a == b;
+}
+"""
+    r_sc = run_still(td, "v4_sc_base.wky", sc_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_sc.returncode != 0 and "refuted" in r_sc.stderr, (r_sc.stdout, r_sc.stderr)
+
+    # 2. Struct with 20 fields (> old VIR_SCALAR_ARR_MAX=16 cap!).
+    fields = "\n".join(f"    i32 fld{i};" for i in range(20))
+    big_st_src = f"""
+struct Big20 {{
+{fields}
+}}
+@no_abort
+pub fn i32 sum_ends(Big20 b)
+    requires b.fld0 >= 0 && b.fld0 <= 100 && b.fld19 >= 0 && b.fld19 <= 100
+    ensures return == b.fld0 + b.fld19
+{{
+    return b.fld0 + b.fld19;
+}}
+"""
+    r_big = run_still(td, "v4_big20.wky", big_st_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_big.returncode == 0, (r_big.stdout, r_big.stderr)
+    if HAS_STRICT:
+        r_big_cpc = run_still(td, "v4_big20.wky", big_st_src, ["--vir-only", "--vir-backend=cpc", "--no-vc-cache"])
+        assert r_big_cpc.returncode == 0, (r_big_cpc.stdout, r_big_cpc.stderr)
+
+    # 3. General MIR_TY_ENUM with multiple payloads.
+    enum_src = """
+enum Expr { Add(i32, i32), Zero }
+@no_abort
+pub fn i32 eval_e(Expr e) {
+    return match e {
+        Add(a, b) => a +% b,
+        Zero => 0
+    };
+}
+"""
+    r_en = run_still(td, "v4_enum.wky", enum_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_en.returncode == 0, (r_en.stdout, r_en.stderr)
+
+    # 4. CONST_STR, SIZEOF, INTRINSIC min/max, SLICE_SUB option/step, SLICE_SPLIT, SLICE_COPY into array.
+    misc_src = """
+@no_abort
+pub fn u64 str_and_size()
+    ensures return == 5
+{
+    str s = "hello";
+    u64 _sz = sizeof(u64);
+    return s.len;
+}
+
+@no_abort
+pub fn i32 safe_min([]i32 s)
+    requires s.len > 0
+{
+    return s.min();
+}
+
+@no_abort
+pub fn bool opt_slice([]i32 s, u64 lo, u64 hi) {
+    return match s.get(lo..hi) {
+        some(_) => true,
+        none => false
+    };
+}
+
+@no_abort
+pub fn u64 step_len([]i32 s)
+    requires s.len == 8
+{
+    stride<i32> st = s[0..8 step 2];
+    return st.len;
+}
+
+@no_abort
+pub fn u64 split_ok([]u8 s, u64 k)
+    requires k <= s.len
+{
+    auto(l, r) = s.split_at(k);
+    return l.len +% r.len;
+}
+
+@no_abort
+pub fn void copy_to_arr([]i32 src, mut [4]i32 dst)
+    requires src.len == 4
+{
+    dst[..] = src[..];
+}
+"""
+    r_misc = run_still(td, "v4_misc.wky", misc_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_misc.returncode == 0, (r_misc.stdout, r_misc.stderr)
+
+    # Negative checks: min on possibly empty slice, dynamic step 0, unguarded split_at, ALLOC under @no_abort.
+    r_min_bad = run_still(td, "v4_min_bad.wky",
+                          "@no_abort pub fn i32 bad_min([]i32 s) { return s.min(); }\n",
+                          ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_min_bad.returncode != 0 and "refuted" in r_min_bad.stderr, (r_min_bad.stdout, r_min_bad.stderr)
+
+    r_step0 = run_still(td, "v4_step0.wky",
+                        "@no_abort pub fn u64 bad_step([]i32 s, i64 k) requires s.len == 8 { stride<i32> st = s[0..8 step k]; return st.len; }\n",
+                        ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_step0.returncode != 0 and "refuted" in r_step0.stderr, (r_step0.stdout, r_step0.stderr)
+
+    r_split_bad = run_still(td, "v4_split_bad.wky",
+                            "@no_abort pub fn u64 bad_split([]u8 s, u64 k) { auto(l, r) = s.split_at(k); return l.len +% r.len; }\n",
+                            ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_split_bad.returncode != 0 and "refuted" in r_split_bad.stderr, (r_split_bad.stdout, r_split_bad.stderr)
+
+    r_alloc_bad = run_still(td, "v4_alloc_bad.wky",
+                            "@no_abort pub fn void bad_alloc() { auto p = own(4); }\n",
+                            ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_alloc_bad.returncode != 0 and ("forbidden" in r_alloc_bad.stderr or "refuted" in r_alloc_bad.stderr), (r_alloc_bad.stdout, r_alloc_bad.stderr)
+
+    # 5. Lexicographic @decreases(a, b) on recursive function and loop.
+    lex_src = """
+@no_abort
+@decreases(m, n)
+pub fn u64 lex_fn(u64 m, u64 n)
+    requires m <= 3 && n <= 10
+{
+    if (m == 0) { return n +% 1; }
+    if (n == 0) { return lex_fn(m - 1, 1); }
+    return lex_fn(m, n - 1);
+}
+"""
+    r_lex = run_still(td, "v4_lex.wky", lex_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_lex.returncode == 0, (r_lex.stdout, r_lex.stderr)
+
+    lex_bad = """
+@no_abort
+@decreases(m, n)
+pub fn u64 lex_bad(u64 m, u64 n)
+    requires m <= 3 && n <= 10
+{
+    if (m == 0) { return n; }
+    return lex_bad(m, n +% 1);
+}
+"""
+    r_lex_bad = run_still(td, "v4_lex_bad.wky", lex_bad, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_lex_bad.returncode != 0 and "refuted" in r_lex_bad.stderr, (r_lex_bad.stdout, r_lex_bad.stderr)
+
+    # 6. Loop-carried result / option (must NOT emit illegal (_ BitVec 0)!).
+    loop_res_src = """
+@no_abort
+pub fn result<i32, i32> loop_res(i32 n)
+    requires n >= 0 && n <= 10
+{
+    i32 i = 0;
+    result<i32, i32> r = ok(0);
+    while (i < n)
+        @invariant(0 <= i && i <= n)
+        @decreases(n - i)
+    {
+        r = ok(i);
+        i = i + 1;
+    }
+    return r;
+}
+
+@no_abort
+pub fn option<i32> loop_opt(i32 n)
+    requires n >= 0 && n <= 10
+{
+    i32 i = 0;
+    option<i32> o = none;
+    while (i < n)
+        @invariant(0 <= i && i <= n)
+        @decreases(n - i)
+    {
+        o = some(i);
+        i = i + 1;
+    }
+    return o;
+}
+"""
+    r_lr = run_still(td, "v4_loop_ro.wky", loop_res_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_lr.returncode == 0, (r_lr.stdout, r_lr.stderr)
+
+    # 7. Boxed-lambda call fails closed with clear message mentioning --emit-lean-model.
+    ind_src = """
+@no_abort
+pub fn i32 call_box(box_lambda<i32(i32)> cb, i32 x) {
+    return cb(x);
+}
+"""
+    r_ind = run_still(td, "v4_indirect.wky", ind_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_ind.returncode != 0 and "--emit-lean-model" in r_ind.stderr, (r_ind.stdout, r_ind.stderr)
+
+    # 8. DX-C12: quantified callee @ensures must NOT turn vacuous (`false`).
+    quant_src = """
+@no_abort
+@ensures(forall(i in 0..s.len) s[i] == 0)
+pub fn void zero_all(mut []i32 s)
+    requires s.len == 2
+{
+    s[0] = 0;
+    s[1] = 0;
+}
+
+@no_abort
+pub fn i32 caller_bad(mut []i32 s)
+    requires s.len == 2
+    ensures return == 42
+{
+    zero_all(mut s);
+    return s[0];
+}
+"""
+    r_q = run_still(td, "v4_quant.wky", quant_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_q.returncode != 0 and "refuted" in r_q.stderr, (r_q.stdout, r_q.stderr)
+
+    # 9. Non-vacuous MUT_PAIR (disjointness checked, positive and negative!).
+    pair_src = """
+@no_abort
+pub fn void swap_ok(mut [4]i32 a, u64 i, u64 j)
+    requires i < 4 && j < 4 && i != j
+{
+    with (mut a.pair(i, j) as p) {}
+}
+"""
+    r_pr = run_still(td, "v4_pair.wky", pair_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_pr.returncode == 0, (r_pr.stdout, r_pr.stderr)
+
+    pair_bad = """
+@no_abort
+pub fn void swap_bad(mut [4]i32 a, u64 i, u64 j)
+    requires i < 4 && j < 4
+{
+    with (mut a.pair(i, j) as p) {}
+}
+"""
+    r_prb = run_still(td, "v4_pair_bad.wky", pair_bad, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_prb.returncode != 0 and "refuted" in r_prb.stderr, (r_prb.stdout, r_prb.stderr)
+
+    # 10. Atomic + SIMD opcodes accepted (no "unsupported opcode").
+    atom_simd_src = """
+@no_abort
+pub fn u64 atom_rw(atomic<u64> a) {
+    a.store(1);
+    return a.load();
+}
+@no_abort
+pub fn i32 simd_smoke() {
+    i32x4 v = 1;
+    return v.sum();
+}
+"""
+    r_as = run_still(td, "v4_atom_simd.wky", atom_simd_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_as.returncode == 0, (r_as.stdout, r_as.stderr)
+
+    # 11. Loop-carried vec + CALL taking/returning slice/result/option.
+    cvr_src = """
+@no_abort
+pub fn u64 slice_len_helper([]i32 s)
+    ensures return == s.len
+{
+    return s.len;
+}
+
+@no_abort
+pub fn u64 call_slice([]i32 s)
+    requires s.len == 3
+    ensures return == 3
+{
+    return slice_len_helper(s);
+}
+
+@no_abort
+pub fn option<i32> opt_helper(i32 x) {
+    if (x > 0) { return some(x); }
+    return none;
+}
+
+@no_abort
+pub fn result<i32, i32> res_helper(i32 x) {
+    if (x > 0) { return ok(x); }
+    return err(1);
+}
+
+@no_abort
+pub fn i32 call_opt_res(i32 x) {
+    option<i32> o = opt_helper(x);
+    result<i32, i32> r = res_helper(x);
+    i32 a = match o { some(v) => v, none => 0 };
+    i32 b = match r { ok(v) => v, err(e) => e };
+    return a +% b;
+}
+
+@no_abort
+pub fn u64 loop_vec(mut vec<i32> v, u64 n)
+    requires n <= 5 && v.len == 0
+{
+    u64 i = 0;
+    while (i < n)
+        @invariant(0 <= i && i <= n)
+        @decreases(n - i)
+    {
+        auto _ok = v.try_insert(0, 1);
+        i = i + 1;
+    }
+    return v.len;
+}
+"""
+    r_cvr = run_still(td, "v4_call_vec_res.wky", cvr_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_cvr.returncode == 0, (r_cvr.stdout, r_cvr.stderr)
+
+    # 12. Lexicographic @decreases on a while loop (positive and negative).
+    lex_lp_ok = """
+@no_abort
+pub fn i32 lex_loop(i32 m, i32 n)
+    requires m >= 0 && m <= 5 && n >= 0 && n <= 5
+{
+    i32 a = m;
+    i32 b = n;
+    while (a > 0 || b > 0)
+        @invariant(a >= 0 && b >= 0 && b <= 5)
+        @decreases(a, b)
+    {
+        if (b > 0) { b = b - 1; }
+        else { a = a - 1; b = 5; }
+    }
+    return a;
+}
+"""
+    r_ll = run_still(td, "v4_lex_loop.wky", lex_lp_ok, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_ll.returncode == 0, (r_ll.stdout, r_ll.stderr)
+
+    # 13. CPC+Ethos certification check on Phase 4 features (enum, misc, lex, loop_ro, pair).
+    if HAS_STRICT:
+        for fname, src in (
+            ("v4_enum.wky", enum_src),
+            ("v4_misc.wky", misc_src),
+            ("v4_lex.wky", lex_src),
+            ("v4_loop_ro.wky", loop_res_src),
+            ("v4_pair.wky", pair_src),
+            ("v4_lex_loop.wky", lex_lp_ok),
+        ):
+            rc = run_still(td, fname, src, ["--vir-only", "--vir-backend=cpc", "--no-vc-cache"])
+            assert rc.returncode == 0, (fname, rc.stdout, rc.stderr)
+
+    # 14. >8 loop accumulators in canonical for (dynamic vir_try_synth_canon_for).
+    acc_decls = "\n".join(f"    i64 a{i} = 0;" for i in range(10))
+    acc_upd = "\n".join(f"        a{i} = a{i} + 1;" for i in range(10))
+    acc_src = f"""
+@no_abort
+pub fn i64 ten_accs(i64 n)
+    requires n >= 0 && n <= 10
+    ensures return == n
+{{
+{acc_decls}
+    for (i in 0..n) {{
+{acc_upd}
+    }}
+    return a9;
+}}
+"""
+    r_acc = run_still(td, "v4_ten_accs.wky", acc_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_acc.returncode == 0, (r_acc.stdout, r_acc.stderr)
+
+    print("  [ok] Phase 4 Vir parity & cap removals (sc_snaps base, Big20, enum, opcodes, lex @decreases, quant, loop vec/res/opt, 10 accs, CPC)")
+
+
+def test_vir_phase4_regressions(td: Path):
+    # 1. Fixed-array struct fields, projected read-only CALL args, post(s).len, and rollback + @ensures_err.
+    p4_fix = ROOT / "tests" / "lib" / "phase4_proof"
+    for name in ("stack_rep_a.wky", "stack_rep_b.wky", "account_rollback.wky"):
+        src = (p4_fix / name).read_text()
+        r = run_still(td, f"v4r_{name}", src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+        assert r.returncode == 0, (name, r.stdout, r.stderr)
+        if HAS_STRICT:
+            rc = run_still(td, f"v4r_{name}", src, ["--vir-only", "--vir-backend=cpc", "--no-vc-cache"])
+            assert rc.returncode == 0, (name, "cpc", rc.stdout, rc.stderr)
+
+    # 2. Two CONST_NULL structs with array fields in one function (no _sarr_0 collision),
+    #    plus non-zero scalarized array literal stored into struct field and split_at on fixed array.
+    two_cn = """
+struct Buf { [4]i32 data; u64 len; }
+@no_abort
+pub fn i32 two_nulls() ensures return == 0 {
+    Buf a = Buf { data: {0, 0, 0, 0}, len: 0 };
+    Buf b = Buf { data: {0, 0, 0, 0}, len: 0 };
+    return a.data[0] + b.data[0];
+}
+@no_abort
+pub fn i32 struct_arr_vals() ensures return == 30 {
+    Buf a = Buf { data: {1, 2, 3, 4}, len: 4 };
+    Buf b = Buf { data: {10, 20, 0, 0}, len: 2 };
+    return a.data[3] + a.data[2] + a.data[1] + b.data[1] + a.data[0];
+}
+@no_abort
+pub fn i32 split_fixed_arr() ensures return == 30 {
+    [4]i32 xs = {10, 20, 30, 40};
+    auto p = xs.split_at(2);
+    return p.1[0];
+}
+"""
+    r_cn = run_still(td, "v4r_two_nulls.wky", two_cn, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_cn.returncode == 0, (r_cn.stdout, r_cn.stderr)
+    if HAS_STRICT:
+        rc_cn = run_still(td, "v4r_two_nulls.wky", two_cn, ["--vir-only", "--vir-backend=cpc", "--no-vc-cache"])
+        assert rc_cn.returncode == 0, (rc_cn.stdout, rc_cn.stderr)
+    mut_fld_idx = """
+@no_abort
+pub fn i32 mut_split_store_invalidates() ensures return == 10 {
+    [4]i32 xs = {10, 20, 30, 40};
+    auto p = mut xs.split_at(2);
+    p.0[0] = 99;
+    return xs[0];
+}
+"""
+    r_mfi = run_still(td, "v4r_mut_fld_idx.wky", mut_fld_idx, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_mfi.returncode != 0 and "refuted" in r_mfi.stderr, (r_mfi.stdout, r_mfi.stderr)
+    mut_fld_ok = """
+@no_abort
+pub fn i32 mut_split_store_ok() ensures return == 99 {
+    [4]i32 xs = {10, 20, 30, 40};
+    auto p = mut xs.split_at(2);
+    p.0[0] = 99;
+    return p.0[0];
+}
+"""
+    r_mfo = run_still(td, "v4r_mut_fld_ok.wky", mut_fld_ok, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_mfo.returncode == 0, (r_mfo.stdout, r_mfo.stderr)
+
+    # 3. seq != in requires (path_cond) must select ALL logic on Z3 and CPC.
+    seq_ne = """
+pub fn u32 ne_req_deduce([4]u8 a, [4]u8 b)
+    requires a.contents != b.contents && a.contents[0] == b.contents[0] && a.contents[1] == b.contents[1] && a.contents[2] == b.contents[2]
+    ensures a.contents[3] != b.contents[3]
+{ return 0; }
+"""
+    r_sn = run_still(td, "v4r_seq_ne.wky", seq_ne, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_sn.returncode == 0, (r_sn.stdout, r_sn.stderr)
+    if HAS_STRICT:
+        rc_sn = run_still(td, "v4r_seq_ne.wky", seq_ne, ["--vir-only", "--vir-backend=cpc", "--no-vc-cache"])
+        assert rc_sn.returncode == 0, (rc_sn.stdout, rc_sn.stderr)
+
+    # 4. Transitive @no_abort propagation to unannotated helper using vec_push (and vec_try_reserve freshness).
+    trans_bad = """
+fn void hidden_push(mut vec<i32> v, i32 x) { vec_push(v, x); }
+@no_abort
+pub fn void entry(mut vec<i32> v, i32 x) { hidden_push(mut v, x); }
+"""
+    r_tb = run_still(td, "v4r_trans_alloc.wky", trans_bad, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_tb.returncode != 0 and "vec_push" in r_tb.stderr, (r_tb.stdout, r_tb.stderr)
+
+    rsv_bad = """
+@no_abort pub fn i64 bad_rsv([]i32 s) requires s.len == 2 {
+    vec<i32> v = {};
+    vec_try_reserve(v, 4);
+    v.extend(s);
+    return vec_len(v);
+}
+"""
+    r_rb = run_still(td, "v4r_rsv_bad.wky", rsv_bad, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_rb.returncode != 0 and "refuted" in r_rb.stderr, (r_rb.stdout, r_rb.stderr)
+
+    rsv_ok = """
+@no_abort pub fn i64 ok_rsv([]i32 s) requires s.len == 2 ensures return == 3 {
+    vec<i32> v = {};
+    if (!vec_try_reserve(v, 4)) { return 3; }
+    v.extend(s);
+    v.insert(0, 9);
+    v.drain(0..0);
+    return vec_len(v);
+}
+"""
+    r_ro = run_still(td, "v4r_rsv_ok.wky", rsv_ok, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_ro.returncode == 0, (r_ro.stdout, r_ro.stderr)
+
+    # 5. Subslice arr_base_off soundness + mutable subslice backing-array havoc.
+    sub_bad = """
+@no_abort pub fn []i32 bad([]i32 s) from(s)
+    requires s.len >= 2 && s[0] == 42
+    ensures return[0] == 42
+{ return s[1..]; }
+"""
+    r_sb = run_still(td, "v4r_sub_bad.wky", sub_bad, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_sb.returncode != 0 and "refuted" in r_sb.stderr, (r_sb.stdout, r_sb.stderr)
+
+    sub_ok = """
+@no_abort pub fn []i32 ok([]i32 s) from(s)
+    requires s.len >= 2 && s[1] == 42
+    ensures return[0] == 42
+{ return s[1..]; }
+"""
+    r_so = run_still(td, "v4r_sub_ok.wky", sub_ok, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_so.returncode == 0, (r_so.stdout, r_so.stderr)
+
+    msub_bad = """
+@no_abort pub fn i32 bad(mut []i32 s)
+    requires s.len >= 2 && s[0] == 0
+    ensures return == 0
+{
+    mut []i32 part = mut s[0..2];
+    return s[0];
+}
+"""
+    r_mb = run_still(td, "v4r_msub_bad.wky", msub_bad, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_mb.returncode != 0 and "refuted" in r_mb.stderr, (r_mb.stdout, r_mb.stderr)
+
+    # 6. Slice fields in structs (split_at / try_split_at / try_zip), store width coercion, and mut_pair deref.
+    tup_src = """
+@no_abort pub fn i64 split_tuple_lens([]i32 s) requires s.len >= 2 ensures return == s.len {
+    auto parts = s.split_at(2);
+    return parts.0.len + parts.1.len;
+}
+@no_abort pub fn i64 try_split_lens([]i32 s, i64 m) ensures return == 0 || return == s.len {
+    return match s.try_split_at(m) { none => 0, some(parts) => parts.0.len + parts.1.len };
+}
+@no_abort pub fn i64 try_zip_eq_lens([]i32 a, []i32 b)
+    ensures return == -1 || (return == a.len && a.len == b.len)
+{
+    return match try_zip(a, b) { none => -1, some(p) => p.0.len == p.1.len ? p.0.len : -2 };
+}
+@boundary @no_abort @requires(i != j && i < 16 && j < 16)
+pub fn pair_proved(mut [16]i32 arr, u64 i, u64 j) -> i32 {
+    with (mut arr.pair(i, j) as p) { i32 tmp = *p; *p = tmp; }
+    return arr[i];
+}
+"""
+    r_tup = run_still(td, "v4r_tup_pair.wky", tup_src, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_tup.returncode == 0, (r_tup.stdout, r_tup.stderr)
+
+    # 7. Opaque-element slice/vec + @destroy safety, impure global havoc, and @total check.
+    dtor_ok = """
+i64 g_ok_d = 0;
+unique struct SafeT { i32 x; }
+impl SafeT { @destroy @no_abort fn void drop_safe(self*) { g_ok_d = g_ok_d +% 1; } }
+@no_abort pub fn i64 ok_drain(mut vec<SafeT> v) requires v.len >= 1 { v.drain(0..1); return v.len; }
+@no_abort pub fn i64 ok_try_copy(mut []SafeT dst, take vec<SafeT> src) {
+    return match dst.try_copy_from(src) { none => -1, some(n) => n };
+}
+@no_abort pub fn i64 ok_owner(mut vec<owner<i32>> v) {
+    return match v.try_drain(0..1) { none => -1, some(n) => n };
+}
+"""
+    r_do = run_still(td, "v4r_dtor_ok.wky", dtor_ok, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_do.returncode == 0, (r_do.stdout, r_do.stderr)
+
+    dtor_havoc = """
+i64 g_h = 0;
+unique struct SideT { i32 x; }
+impl SideT { @destroy @no_abort fn void drop_side(self*) { g_h = g_h +% 1; } }
+@no_abort pub fn bool use_side(mut vec<SideT> v) requires v.len >= 1 ensures return == true {
+    g_h = 0;
+    v.drain(0..1);
+    return g_h == 0;
+}
+"""
+    r_dh = run_still(td, "v4r_dtor_havoc.wky", dtor_havoc, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_dh.returncode != 0 and "refuted" in r_dh.stderr, (r_dh.stdout, r_dh.stderr)
+
+    dtor_nt = """
+i64 g_nt = 0;
+unique struct NonTot { i32 x; }
+impl NonTot { @destroy @no_abort fn void drop_nt(self*) { g_nt = g_nt +% 1; } }
+@no_abort @total pub fn void use_nt(mut vec<NonTot> v) requires v.len >= 1 { v.drain(0..1); }
+"""
+    r_dn = run_still(td, "v4r_dtor_nt.wky", dtor_nt, ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_dn.returncode != 0 and "implicit destructor" in r_dn.stderr, (r_dn.stdout, r_dn.stderr)
+
+    # 8. Non-trapping lossy float->int allowed under @no_abort; checked (i32)f64 rejected.
+    r_fl_ok = run_still(td, "v4r_lossy_f2i.wky", "@no_abort pub fn i32 f(f64 x) { return lossy_i32(x); }\n",
+                        ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_fl_ok.returncode == 0, (r_fl_ok.stdout, r_fl_ok.stderr)
+    r_fl_bad = run_still(td, "v4r_chk_f2i.wky", "@no_abort pub fn i32 f(f64 x) { return (i32)x; }\n",
+                         ["--vir-only", "--vir-backend=z3", "--no-vc-cache"])
+    assert r_fl_bad.returncode != 0 and "float_to_int" in r_fl_bad.stderr, (r_fl_bad.stdout, r_fl_bad.stderr)
+
+    print("  [ok] Phase 4 Vir deep regressions (stack_rep, account_rollback, seq!=, trans_alloc, vec_try_reserve, subslice base/havoc, tuple slices, pair, opaque dtor, f2i)")
+
+
 def main():
     print("Running Phase 2.0 Vir & SoundnessM0 test suite...")
     with tempfile.TemporaryDirectory(prefix="wky-vir-p2-") as d:
@@ -996,6 +1585,8 @@ def main():
         test_vir_slice_and_vec_edit(td)
         test_vir_phase2_only_regressions(td)
         test_vir_phase3_backend_and_cache(td)
+        test_vir_phase4_parity_and_caps(td)
+        test_vir_phase4_regressions(td)
         test_lean_m0_soundness(td)
     print("Phase 2.0 Vir & SoundnessM0 tests PASSED!")
 

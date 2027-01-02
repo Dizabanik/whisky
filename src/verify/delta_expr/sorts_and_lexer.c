@@ -315,12 +315,13 @@ static DxNode *dx_build_spec_path_proj(DxParser *dp, const MirFunc *callee,
                 return NULL;
             }
             const char *base_sym = cur->flat_sym ? cur->flat_sym : cur->name;
-            char flat[256];
-            snprintf(flat, sizeof(flat), "%s__%s", base_sym ? base_sym : "obj", fname);
+            const char *bs = base_sym ? base_sym : "obj";
+            char *flat = arena_alloc(dp->arena, strlen(bs) + 2u + strlen(fname) + 1u);
+            sprintf(flat, "%s__%s", bs, fname);
             DxNode *fn_nd = dx_new(dp, DX_FIELD);
             fn_nd->lhs = cur;
             fn_nd->field = fname;
-            fn_nd->flat_sym = arena_strdup(dp->arena, flat);
+            fn_nd->flat_sym = flat;
             fn_nd->is_post = cur->is_post;
             fn_nd->mir_type = ft;
             if (!dx_sort_from_mir_type(ft, dp->force_math_int, &fn_nd->sort)) {

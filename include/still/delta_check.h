@@ -16,19 +16,23 @@ typedef enum {
 
 typedef struct WkyDeltaSpec {
     const char *func_name;
-    const char *drop_params[16];
+    const char **drop_params;
     uint32_t drop_param_count;
+    uint32_t drop_param_cap;
     const char *drop_expr;
-    const char *instance_params[16];
+    const char **instance_params;
     uint32_t instance_param_count;
+    uint32_t instance_param_cap;
     const char *drop_instances_expr;
-    const char *relax_params[16];
+    const char **relax_params;
     uint32_t relax_param_count;
+    uint32_t relax_param_cap;
     const char *relax_expr;
     /* Data refinement for API refactors: embed: new_p = expr_over_old, ... */
-    const char *embed_names[16];
-    const char *embed_exprs[16];
+    const char **embed_names;
+    const char **embed_exprs;
     uint32_t embed_count;
+    uint32_t embed_cap;
     /* Return projection: project: old_ret_expr_over_new_ret */
     const char *project_expr;
     int use_math_int;

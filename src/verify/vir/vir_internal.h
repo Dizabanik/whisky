@@ -25,17 +25,23 @@ typedef struct VirVal_s {
     int is_array;
     int is_scalar_arr;
     int is_slice;
+    int is_opaque_elem;
+    int is_stride;
     int is_vec;
     const char *slice_len;
     const char *slice_base;
+    const char *stride_step;
     const char *vec_cap;
     uint32_t slice_src_local; /* backing local for subslice views, or MIR_NO_LOCAL */
     const char *sub_lo;       /* offset relative to backing local at subslice creation */
     int is_full_sub;          /* 1 iff subslice covers [0, backing.len) */
     int is_struct;
     const MirStruct *st;
+    const MirModule *st_mod;
     int is_result;
     int is_option;
+    int is_enum;
+    const MirEnum *en;
     const char *res_ok;
     uint32_t ok_w;
     int ok_sgn;
@@ -47,7 +53,9 @@ typedef struct VirVal_s {
     int err_bool;
     const struct VirVal_s *err_val;
     uint64_t array_len;
-    const char *elems[VIR_SCALAR_ARR_MAX];
+    const char **elems;       /* dynamic slot array: scalarized array, struct fields, or enum payload */
+    struct VirVal_s *elem_vals; /* optional parallel sub-VirVal array for slice/vec/stride struct leaves */
+    uint32_t elem_count;
     int valid;
 } VirVal;
 typedef struct {
@@ -71,9 +79,15 @@ typedef struct {
     uint32_t header_bb;
     unsigned char *in_loop;    /* [nb] */
     unsigned char *mod_locals; /* [lc] */
+    unsigned char *mod_meta_locals; /* [lc]: 1 iff slice/vec len/base/cap may change */
     const char *inv_expr;
     const char *dec_expr;
     const char *entry_dec_smt;
+    const char *const *entry_dec_parts;
+    uint32_t entry_dec_count;
+    uint32_t dec_w;
+    uint32_t synth_var_lids[2];
+    uint32_t synth_var_count;
     int dec_checked;
 } VirLoop;
 
@@ -98,6 +112,10 @@ int build_env_subst(Arena *arena, const MirFunc *fn, const VirVal *vals,
                            VirArithMode mode,
                            DxVar **vars_out, uint32_t *vc_out,
                            DxSubst **subs_out, uint32_t *sc_out);
+int build_env_subst_loop(Arena *arena, const MirFunc *fn, const VirVal *vals,
+                         const VirLoop *lp, VirArithMode mode,
+                         DxVar **vars_out, uint32_t *vc_out,
+                         DxSubst **subs_out, uint32_t *sc_out);
 int build_env_subst_res_val(Arena *arena, const MirFunc *fn, const VirVal *vals,
                             int include_all_locals,
                             const char *ret_sym, int has_ret,
@@ -159,16 +177,58 @@ int topo_with_loops(const MirFunc *fn, const VirLoop *loops, uint32_t lcnt,
 const char *vir_arr_sort_str(Arena *arena, uint32_t ew, int ebool);
 int vir_array_info(const MirType *ty, uint64_t *len_out, uint32_t *ew_out, int *esgn_out, int *ebool_out);
 int vir_slice_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out);
+int vir_opaque_seq_info(const MirType *ty, int *is_vec_out);
+int vir_elem_dtor_not_total(const MirModule *mod, const MirType *ty);
+int vir_stride_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out);
 int vir_vec_info(const MirType *ty, uint32_t *ew_out, int *esgn_out, int *ebool_out);
+int vir_enum_info(const MirModule *mod, const MirType *ty, const MirEnum **en_out);
 int vir_res_payload_ok(const MirModule *mod, const MirType *ty, VirArithMode mode);
 int vir_res_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode);
 int vir_opt_ty_supported(const MirModule *mod, const MirType *ty, VirArithMode mode);
+int vir_is_opaque_local_ty(const MirType *ty);
+int vir_is_opaque_local_ty_mod(const MirModule *mod, const MirType *ty);
+uint32_t vir_struct_leaf_count(const MirModule *mod, const MirStruct *st, int depth);
+int vir_struct_leaf_type(const MirModule *mod, const MirStruct *st, uint32_t leaf_idx,
+                         const MirType **ty_out, int depth);
+int vir_struct_proj_leaf_range(const MirModule *mod, const MirStruct *st,
+                               const MirProj *projs, uint32_t proj_count,
+                               uint32_t *off_out, uint32_t *cnt_out, const MirType **ty_out);
+int vir_resolve_proj_val(Arena *arena, const MirModule *mod,
+                         const VirVal *root, const MirPath *path, VirVal *out);
+void vir_struct_init_leaf_syms(Arena *arena, const MirModule *mod, const MirStruct *st,
+                               const char *prefix, VirVal *v, uint32_t *leaf_cursor,
+                               VirArithMode mode, StrArr *decls, int emit_mode);
+void vir_struct_bind_leaves(Arena *arena, const MirModule *mod, const MirStruct *st,
+                            const char *prefix, const VirVal *v, uint32_t *leaf_cursor,
+                            int force_int, DxSubst *subs, uint32_t *sc);
+void vir_struct_bind_inv_vars(Arena *arena, const MirModule *mod, const MirStruct *st,
+                              const char *prefix, const VirVal *v, uint32_t *leaf_cursor,
+                              int force_int, DxVar *vars, uint32_t *vc,
+                              DxSubst *subs, uint32_t *sc);
+int vir_struct_leaf_inv_ok(const VirVal *v);
+void vir_val_alloc_elems(Arena *arena, VirVal *v, uint32_t count);
+void vir_val_set_elem(Arena *arena, VirVal *v, uint32_t idx, const char *sym);
+const char *vir_val_get_elem(const VirVal *v, uint32_t idx);
+void vir_val_set_sub_val(Arena *arena, VirVal *v, uint32_t idx, const VirVal *sub);
+const VirVal *vir_val_get_sub_val(const VirVal *v, uint32_t idx);
+VirVal vir_val_clone_elems_copy(Arena *arena, const VirVal *v);
+const char *vir_utf8_boundary_pred(Arena *arena, const char *bytes, const char *index, const char *length);
+int vir_split_top_level_commas(Arena *arena, const char *expr, const char ***parts_out, uint32_t *count_out);
+const char *vir_lex_term_pred_w(Arena *arena, VirArithMode mode, uint32_t mw,
+                                const char *const *cur_m, const char *const *next_m, uint32_t cnt);
+const char *vir_lex_term_pred(Arena *arena, VirArithMode mode,
+                              const char *const *cur_m, const char *const *next_m, uint32_t cnt);
 const char *vir_slice_endpoint64(Arena *arena, const VirVal *vals, uint32_t lc, const MirPath *p);
 int vir_resolve_dyn_range(Arena *arena, const VirVal *vals, uint32_t lc, const MirPath *rng_path,
                           const char *base, int is_clamp, int is_vec,
                           const char **lo_out, const char **end_out,
                           const char **bounds_out, const char **has_step_out,
                           const char **step_out, const char **removed_out);
+int vir_resolve_slice_sub_bounds_ex(Arena *arena, const MirInst *in, const VirVal *vals, uint32_t lc,
+                                    const char *base, const char *utf8_bytes,
+                                    const char **lo_out, const char **len_out,
+                                    const char **step_out, const char **bounds_out,
+                                    int *exact_out, char *err_buf, size_t err_cap);
 int vir_resolve_slice_sub_bounds(Arena *arena, const MirInst *in, const VirVal *vals, uint32_t lc,
                                  const char *base, const char **lo_out, const char **len_out,
                                  const char **bounds_out, char *err_buf, size_t err_cap);
@@ -187,9 +247,17 @@ int vir_build_struct_inv_pred(Arena *arena, const MirModule *mod, const MirStruc
                                      const VirVal *v, VirArithMode mode,
                                      const char **pred_out, char *err_buf, size_t err_cap);
 const char *const *vir_clone_elems(Arena *arena, const VirVal *v);
+const char *vir_materialize_scalar_arr(Arena *arena, const VirVal *sv,
+                                       uint32_t *seq, uint32_t *aseq,
+                                       StrArr *decls, int *uses_arrays);
+void vir_havoc_globals(Arena *arena, const MirFunc *fn, VirVal *vals, uint32_t lc,
+                       VirArithMode mode, uint32_t *seq, uint32_t *aseq,
+                       StrArr *decls, int *uses_arrays);
 void vir_compute_func_mir_sha256(Arena *arena, const MirFunc *fn, char out_hex[65]);
 const char *vir_const_str(Arena *arena, VirArithMode mode, int64_t val, uint32_t w, int is_signed);
 const char *vir_const_str_inst(Arena *arena, VirArithMode mode, const MirInst *in, uint32_t w, int is_signed);
+char *vir_dx_to_measure_str_w(Arena *arena, VirArithMode mode, uint32_t mw,
+                              const DxNode *n, const DxSubst *subs, uint32_t sc);
 char *vir_dx_to_measure_str(Arena *arena, VirArithMode mode,
                                    const DxNode *n, const DxSubst *subs, uint32_t sc);
 char *vir_dx_to_str(Arena *arena, const DxNode *n, const DxSubst *subs, uint32_t sc);
@@ -198,6 +266,7 @@ int vir_extract_expected_obligations(Arena *arena, const MirModule *mod, const M
                                      uint32_t *count_out, char *err_buf, size_t err_cap);
 char *vir_fmt(Arena *arena, const char *fmt, ...);
 int vir_is_recursive_edge(const MirModule *mod, const MirFunc *caller, const MirFunc *callee);
+int vir_func_eff_no_abort(const MirModule *mod, const MirFunc *fn);
 int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                    VirArithMode mode, VirFunc *out_vf, char *err_buf, size_t err_cap);
 const char *vir_ob_kind_name(VirObKind k);
@@ -214,4 +283,5 @@ int vir_static_call_depth(const MirModule *mod, const MirFunc *fn,
 int vir_struct_all_fields_valid(const VirVal *v);
 int vir_struct_has_inv(const MirStruct *st);
 int vir_struct_info(const MirModule *mod, const MirType *ty, const MirStruct **st_out);
+int vir_func_requires_is_runtime_evaluable(Arena *arena, const MirModule *mod, const MirFunc *fn);
 void virobvec_push(VirObVec *v, VirObligation ob);
