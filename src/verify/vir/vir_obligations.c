@@ -216,6 +216,7 @@ void add_ob(Arena *arena, VirObVec *obs, const MirFunc *fn, const char mir_sha[6
     ob.predicate = arena_strdup(arena, pred);
     ob.assumption_mask = assume_mask;
     ob.decl_limit = 0;
+    ob.is_req_def = 0;
     memcpy(ob.mir_sha256, mir_sha, 65);
     ob.status = VIR_OB_UNRESOLVED;
     virobvec_push(obs, ob);

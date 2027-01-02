@@ -19,6 +19,11 @@ void wky_project_free(WkyProject *p) {
     free(p->pkg_kind);
     free(p->pkg_entry);
     free(p->pkg_spec);
+    free(p->policy_file);
+    for (size_t i = 0; i < p->dep_names.count; ++i) free(p->dep_names.items[i]);
+    free(p->dep_names.items);
+    for (size_t i = 0; i < p->dep_paths.count; ++i) free(p->dep_paths.items[i]);
+    free(p->dep_paths.items);
     memset(p, 0, sizeof(*p));
 }
 
@@ -120,7 +125,7 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
     if (got != (size_t)sz) { free(buf); return 0; }
     buf[sz] = '\0';
 
-    int in_pkg = 0;
+    int sec = 0; /* 0=other, 1=[package], 2=[policy], 3=[dependencies] */
     int in_ml_str = 0;
     unsigned lineno = 0;
     char *cur = buf;
@@ -160,13 +165,16 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
                 free(buf);
                 return 0;
             }
-            in_pkg = (strcmp(line, "[package]") == 0);
+            if (strcmp(line, "[package]") == 0) sec = 1;
+            else if (strcmp(line, "[policy]") == 0) sec = 2;
+            else if (strcmp(line, "[dependencies]") == 0) sec = 3;
+            else sec = 0;
             continue;
         }
-        if (!in_pkg) continue;
+        if (sec == 0) continue;
         char *eq = strchr(line, '=');
         if (!eq) {
-            fprintf(stderr, "wky: %s:%u: malformed manifest (expected 'key = value' in [package])\n",
+            fprintf(stderr, "wky: %s:%u: malformed manifest (expected 'key = value')\n",
                     manifest_path, lineno);
             free(buf);
             return 0;
@@ -175,15 +183,72 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
         char *k = trim_ws(line);
         char *v = trim_ws(eq + 1);
         if (!*k || !*v) {
-            fprintf(stderr, "wky: %s:%u: malformed manifest (empty key or value in [package])\n",
+            fprintf(stderr, "wky: %s:%u: malformed manifest (empty key or value)\n",
                     manifest_path, lineno);
             free(buf);
             return 0;
         }
+        if (sec == 3) {
+            char *dep_path = NULL;
+            size_t vl = strlen(v);
+            if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') {
+                v[vl - 1] = '\0';
+                dep_path = wky_strdup(v + 1);
+            } else if (vl >= 2 && v[0] == '{' && v[vl - 1] == '}') {
+                v[vl - 1] = '\0';
+                char *inner = trim_ws(v + 1);
+                char *tok = strtok(inner, ",");
+                while (tok) {
+                    char *t = trim_ws(tok);
+                    char *ieq = strchr(t, '=');
+                    if (!ieq) {
+                        fprintf(stderr, "wky: %s:%u: malformed inline table in [dependencies]\n",
+                                manifest_path, lineno);
+                        free(dep_path);
+                        free(buf);
+                        return 0;
+                    }
+                    *ieq = '\0';
+                    char *ik = trim_ws(t);
+                    char *iv = trim_ws(ieq + 1);
+                    size_t ivl = strlen(iv);
+                    if (strcmp(ik, "path") == 0) {
+                        if (ivl < 2 || iv[0] != '"' || iv[ivl - 1] != '"') {
+                            fprintf(stderr, "wky: %s:%u: invalid path string in [dependencies]\n",
+                                    manifest_path, lineno);
+                            free(dep_path);
+                            free(buf);
+                            return 0;
+                        }
+                        iv[ivl - 1] = '\0';
+                        free(dep_path);
+                        dep_path = wky_strdup(iv + 1);
+                    }
+                    tok = strtok(NULL, ",");
+                }
+            } else {
+                fprintf(stderr, "wky: %s:%u: malformed [dependencies] entry for '%s'\n",
+                        manifest_path, lineno, k);
+                free(buf);
+                return 0;
+            }
+            if (dep_path) {
+                if (out->dep_names.count == out->dep_names.cap) {
+                    size_t nc = out->dep_names.cap ? out->dep_names.cap * 2 : 4;
+                    out->dep_names.items = realloc(out->dep_names.items, nc * sizeof(char *));
+                    out->dep_paths.items = realloc(out->dep_paths.items, nc * sizeof(char *));
+                    out->dep_names.cap = nc;
+                    out->dep_paths.cap = nc;
+                }
+                out->dep_names.items[out->dep_names.count++] = wky_strdup(k);
+                out->dep_paths.items[out->dep_paths.count++] = dep_path;
+            }
+            continue;
+        }
         size_t vl = strlen(v);
         if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') {
             if (v[0] == '"') {
-                fprintf(stderr, "wky: %s:%u: malformed manifest (invalid string value in [package])\n",
+                fprintf(stderr, "wky: %s:%u: malformed manifest (invalid string value)\n",
                         manifest_path, lineno);
                 free(buf);
                 return 0;
@@ -192,11 +257,15 @@ static int parse_wky_toml_basic(const char *manifest_path, WkyProject *out) {
         }
         v[vl - 1] = '\0';
         v++;
-        if (!strcmp(k, "name") && !out->pkg_name) out->pkg_name = wky_strdup(v);
-        else if (!strcmp(k, "version") && !out->pkg_version) out->pkg_version = wky_strdup(v);
-        else if (!strcmp(k, "kind") && !out->pkg_kind) out->pkg_kind = wky_strdup(v);
-        else if (!strcmp(k, "entry") && !out->pkg_entry) out->pkg_entry = wky_strdup(v);
-        else if (!strcmp(k, "spec") && !out->pkg_spec) out->pkg_spec = wky_strdup(v);
+        if (sec == 1) {
+            if (!strcmp(k, "name") && !out->pkg_name) out->pkg_name = wky_strdup(v);
+            else if (!strcmp(k, "version") && !out->pkg_version) out->pkg_version = wky_strdup(v);
+            else if (!strcmp(k, "kind") && !out->pkg_kind) out->pkg_kind = wky_strdup(v);
+            else if (!strcmp(k, "entry") && !out->pkg_entry) out->pkg_entry = wky_strdup(v);
+            else if (!strcmp(k, "spec") && !out->pkg_spec) out->pkg_spec = wky_strdup(v);
+        } else if (sec == 2) {
+            if (!strcmp(k, "file") && !out->policy_file) out->policy_file = wky_strdup(v);
+        }
     }
     if (in_ml_str) {
         fprintf(stderr, "wky: %s:%u: malformed manifest (unterminated multiline string)\n",
@@ -471,6 +540,13 @@ int wky_write_multi_bundle(const char *build_dir, const char *entry_path,
 
 int wky_find_sidecar_policy(const WkyProject *proj, const char *entry_path, char **out_path) {
     *out_path = NULL;
+    if (proj && proj->policy_file && proj->policy_file[0]) {
+        char *cand = (proj->policy_file[0] == '/')
+            ? wky_strdup(proj->policy_file)
+            : wky_asprintf("%s/%s", proj->root_dir ? proj->root_dir : ".", proj->policy_file);
+        if (wky_file_exists(cand)) { *out_path = cand; return 1; }
+        free(cand);
+    }
     char *edir = entry_path ? wky_dirname_dup(entry_path) : NULL;
     const char *dirs[2] = { proj && proj->root_dir ? proj->root_dir : ".", edir };
     const char *names[2] = { "policy.toml", "release-policy.toml" };

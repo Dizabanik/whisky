@@ -260,6 +260,10 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             free(decls.items); free(obs.items);
             return 0;
         }
+        if (mode != VIR_ARITH_MATH_INT && !dx_expr_math_width_ok(req, 512u)) {
+            snprintf(err_buf, err_cap, "vir: @requires exceeds 512-bit exact math width in '%s'", fn->name);
+            free(decls.items); free(obs.items); return 0;
+        }
         DxDefinedOb *rdefs = NULL; uint32_t rdcnt = 0;
         dx_collect_definedness(arena, req, "v_", rs, rsc, "true", &rdefs, &rdcnt);
         for (uint32_t di = 0; di < rdcnt; ++di) {
@@ -268,6 +272,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
             add_ob_lim(arena, &obs, decls.count, fn, mir_sha, 0, 1000u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
                    fn->line, fn->col, dk, vir_fmt(arena, "req_def=%u", di),
                    rdefs[di].guard_smt, entry_vals, entry_vals, rdefs[di].smt_pred, VIR_ASSUME_NONE);
+            obs.items[obs.count - 1].is_req_def = 1;
         }
         strarr_push(&decls, vir_fmt(arena, "(assert %s)", vir_dx_to_str(arena, req, rs, rsc)));
     }
@@ -283,6 +288,19 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                 mode == VIR_ARITH_MATH_INT, 0, 0, &dn, NULL, &esc, err_buf, err_cap)) {
             free(decls.items); free(obs.items);
             return 0;
+        }
+        if (mode != VIR_ARITH_MATH_INT && !dx_measure_fits_66(dn)) {
+            snprintf(err_buf, err_cap, "vir: @decreases measure exceeds 66-bit BV width in '%s' (use --vir-math-int)", fn->name);
+            free(decls.items); free(obs.items); return 0;
+        }
+        DxDefinedOb *ddefs = NULL; uint32_t ddcnt = 0;
+        dx_collect_definedness(arena, dn, "v_", ds, dsc, "true", &ddefs, &ddcnt);
+        for (uint32_t di = 0; di < ddcnt; ++di) {
+            VirObKind dk = !strcmp(ddefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                         : (!strcmp(ddefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+            add_ob_lim(arena, &obs, decls.count, fn, mir_sha, 0, 900u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+                   fn->line, fn->col, dk, vir_fmt(arena, "dec_def=%u", di),
+                   ddefs[di].guard_smt, entry_vals, entry_vals, ddefs[di].smt_pred, base_assume);
         }
         fn_entry_dec = vir_dx_to_measure_str(arena, mode, dn, ds, dsc);
     }
@@ -627,6 +645,21 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 if (!dx_parse_and_check(arena, mod, lp->dec_expr, hv_v, hvc,
                                         mode == VIR_ARITH_MATH_INT, 0, 0, &dn, NULL, &esc, err_buf, err_cap)) {
                     free(decls.items); free(obs.items); return 0;
+                }
+                if (mode != VIR_ARITH_MATH_INT && !dx_measure_fits_66(dn)) {
+                    snprintf(err_buf, err_cap, "vir: loop @decreases measure exceeds 66-bit BV width in '%s' (use --vir-math-int)", fn->name);
+                    free(decls.items); free(obs.items); return 0;
+                }
+                DxDefinedOb *ldd = NULL; uint32_t lddc = 0;
+                dx_collect_definedness(arena, dn, "v_", hv_s, hsc, "true", &ldd, &lddc);
+                for (uint32_t di = 0; di < lddc; ++di) {
+                    VirObKind dk = !strcmp(ldd[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                                 : (!strcmp(ldd[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                    const char *gpc = (!strcmp(ldd[di].guard_smt, "true"))
+                                          ? pc : vir_fmt(arena, "(and %s %s)", pc, ldd[di].guard_smt);
+                    add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, 600u + di, MIR_OP_ASSERT, MIR_BIN_ADD, 0, 0,
+                           blk->term.line, blk->term.col, dk, vir_fmt(arena, "ldec_def=%u", di),
+                           gpc, entry_vals, vals, ldd[di].smt_pred, pc_assume);
                 }
                 lp->entry_dec_smt = vir_dx_to_measure_str(arena, mode, dn, hv_s, hsc);
                 lp->dec_checked = 1;
@@ -2318,6 +2351,17 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                             mode == VIR_ARITH_MATH_INT, 0, 1, &ens_ok, NULL, &esc_err, err_buf, err_cap)) {
                         free(decls.items); free(obs.items); return 0;
                     }
+                    DxDefinedOb *okdefs = NULL; uint32_t okdc = 0;
+                    dx_collect_definedness(arena, ens_ok, "v_", es, esc, "true", &okdefs, &okdc);
+                    for (uint32_t di = 0; di < okdc; ++di) {
+                        VirObKind dk = !strcmp(okdefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                                     : (!strcmp(okdefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                        const char *gpc = (!strcmp(okdefs[di].guard_smt, "true"))
+                                              ? use_pc : vir_fmt(arena, "(and %s %s)", use_pc, okdefs[di].guard_smt);
+                        add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 120u + di, MIR_OP_NOP, MIR_BIN_ADD,
+                               0, 0, t->line, t->col, dk, vir_fmt(arena, "ok_def=%u", di),
+                               gpc, entry_vals, vals, okdefs[di].smt_pred, pc_assume);
+                    }
                     const char *opsig = valid_ret ? vir_fmt(arena, "ok_ret=%s", rsym) : "ok_ret=void";
                     add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 1u, MIR_OP_NOP, MIR_BIN_ADD,
                            is_res_r ? vals[t->ret_path.root_local].ok_w : (valid_ret ? vals[t->ret_path.root_local].width : 0),
@@ -2347,6 +2391,17 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                 if (!dx_parse_and_check(arena, mod, fn->ensures_err_expr, ev, evc,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {
                     free(decls.items); free(obs.items); return 0;
+                }
+                DxDefinedOb *erdefs = NULL; uint32_t erdc = 0;
+                dx_collect_definedness(arena, ens_err, "v_", es, esc, "true", &erdefs, &erdc);
+                for (uint32_t di = 0; di < erdc; ++di) {
+                    VirObKind dk = !strcmp(erdefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                                 : (!strcmp(erdefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                    const char *gpc = (!strcmp(erdefs[di].guard_smt, "true"))
+                                          ? use_pc : vir_fmt(arena, "(and %s %s)", use_pc, erdefs[di].guard_smt);
+                    add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 140u + di, MIR_OP_NOP, MIR_BIN_ADD,
+                           0, 0, t->line, t->col, dk, vir_fmt(arena, "err_def=%u", di),
+                           gpc, entry_vals, vals, erdefs[di].smt_pred, pc_assume);
                 }
                 add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 2u, MIR_OP_NOP, MIR_BIN_ADD,
                        rv.err_w, rv.err_sgn, t->line, t->col, VIR_OB_FAULT_ENSURES,
@@ -2449,6 +2504,17 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
                                         mode == VIR_ARITH_MATH_INT, 0, 1, &ens_err, NULL, &esc_err, err_buf, err_cap)) {
                     free(decls.items); free(obs.items); return 0;
                 }
+                DxDefinedOb *erdefs = NULL; uint32_t erdc = 0;
+                dx_collect_definedness(arena, ens_err, "v_", es, esc, "true", &erdefs, &erdc);
+                for (uint32_t di = 0; di < erdc; ++di) {
+                    VirObKind dk = !strcmp(erdefs[di].kind, "shift") ? VIR_OB_SHIFT_OOB
+                                 : (!strcmp(erdefs[di].kind, "bounds") ? VIR_OB_BOUNDS : VIR_OB_DIV0);
+                    const char *gpc = (!strcmp(erdefs[di].guard_smt, "true"))
+                                          ? pc : vir_fmt(arena, "(and %s %s)", pc, erdefs[di].guard_smt);
+                    add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + 140u + di, MIR_OP_NOP, MIR_BIN_ADD,
+                           0, 0, t->line, t->col, dk, vir_fmt(arena, "err_def=%u", di),
+                           gpc, entry_vals, vals, erdefs[di].smt_pred, pc_assume);
+                }
                 const char *opsig = valid_ret ? vir_fmt(arena, "err_ret=%s", rsym) : "err_ret=void";
                 add_ob_lim(arena, &obs, decls.count, fn, mir_sha, bi, blk->inst_count + fn->param_count, MIR_OP_NOP, MIR_BIN_ADD,
                        is_res_r ? vals[t->ret_path.root_local].err_w : (valid_ret ? vals[t->ret_path.root_local].width : 0),
@@ -2546,6 +2612,7 @@ int vir_lower_func(Arena *arena, const MirModule *mod, const MirFunc *fn,
         out_vf->name = arena_strdup(arena, fn->name);
         out_vf->mode = mode;
         out_vf->uses_arrays = uses_arrays;
+        out_vf->has_entry_assumptions = (base_assume != VIR_ASSUME_NONE);
         out_vf->ssa_count = seq;
         memcpy(out_vf->mir_sha256, mir_sha, 65);
         out_vf->decls = arena_alloc(arena, sizeof(const char *) * (decls.count ? decls.count : 1));

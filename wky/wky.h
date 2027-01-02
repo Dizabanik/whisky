@@ -57,6 +57,9 @@ typedef struct {
     char *pkg_kind;
     char *pkg_entry;     /* Entry relative to root_dir */
     char *pkg_spec;
+    char *policy_file;   /* [policy] file = "..." relative to root_dir */
+    StrVec dep_names;    /* [dependencies] names */
+    StrVec dep_paths;    /* [dependencies] resolved local paths */
     int has_manifest;
 } WkyProject;
 

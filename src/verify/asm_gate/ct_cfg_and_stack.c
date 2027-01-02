@@ -571,6 +571,12 @@ WkyAsmStatus verify_arm64_ct_cfg(Arena *arena, const AsmFunc *af,
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }
+            if (!strcmp(in->mnem, "bl") || !strcmp(in->mnem, "blr")) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret function '%s' calls helper '%s %s' (unverified constant-time/register-scrub boundary; inline helper)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
             if (in->is_cond_br) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret function '%s' contains secret-dependent conditional branch '%s %s' (forbidden: timing side-channel; use branchless bitwise/csel)",
@@ -854,6 +860,19 @@ WkyAsmStatus verify_x86_ct_cfg(Arena *arena, const AsmFunc *af,
             if (in->is_tail_call) {
                 snprintf(err_buf, err_cap,
                          "asm-gate: @secret x86-64 function '%s' performs tail-call jump '%s %s' (forbidden: bypasses exit scrubbing)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (!strcmp(in->mnem, "call") || !strcmp(in->mnem, "callq")) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret x86-64 function '%s' calls helper '%s %s' (unverified constant-time/register-scrub boundary; inline helper)",
+                         af->name, in->mnem, in->ops);
+                return WKY_ASM_CT_VIOLATION;
+            }
+            if (!in->is_prologue && !in->is_epilogue &&
+                (!strcmp(in->mnem, "push") || !strcmp(in->mnem, "pushq"))) {
+                snprintf(err_buf, err_cap,
+                         "asm-gate: @secret x86-64 function '%s' executes non-prologue '%s %s' (may spill secret data unscrubbed)",
                          af->name, in->mnem, in->ops);
                 return WKY_ASM_CT_VIOLATION;
             }

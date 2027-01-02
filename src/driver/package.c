@@ -78,8 +78,9 @@ int wky_package_load(Arena *arena, const char *manifest_path, WkyPackage *out,
             }
             if (!strcmp(line, "[package]")) section = 1;
             else if (!strcmp(line, "[dependencies]")) section = 2;
+            else if (!strcmp(line, "[policy]")) section = 3;
             else {
-                fail_msg(err_buf, err_cap, line_no, "unknown section in wky.toml (expected [package] or [dependencies])");
+                fail_msg(err_buf, err_cap, line_no, "unknown section in wky.toml (expected [package], [dependencies], or [policy])");
                 ok = 0; break;
             }
             continue;
@@ -94,7 +95,23 @@ int wky_package_load(Arena *arena, const char *manifest_path, WkyPackage *out,
         char *key = trim(line);
         char *raw_val = trim(eq + 1);
         const char *val = NULL;
-        if (!*key || !parse_quoted(arena, raw_val, &val)) {
+        int parsed_ok = parse_quoted(arena, raw_val, &val);
+        if (!parsed_ok && section == 2) {
+            size_t rl = strlen(raw_val);
+            if (rl >= 2 && raw_val[0] == '{' && raw_val[rl - 1] == '}') {
+                raw_val[rl - 1] = '\0';
+                char *inner = trim(raw_val + 1);
+                char *ieq = strchr(inner, '=');
+                if (ieq) {
+                    *ieq = '\0';
+                    char *ik = trim(inner);
+                    char *iv = trim(ieq + 1);
+                    if (!strcmp(ik, "path") && parse_quoted(arena, iv, &val))
+                        parsed_ok = 1;
+                }
+            }
+        }
+        if (!*key || !parsed_ok) {
             fail_msg(err_buf, err_cap, line_no, "wky.toml expects non-empty keys and quoted string values");
             ok = 0; break;
         }
@@ -150,8 +167,17 @@ int wky_package_load(Arena *arena, const char *manifest_path, WkyPackage *out,
             dep->next = out->deps;
             out->deps = dep;
             out->dep_count++;
+        } else if (section == 3) {
+            if (strcmp(key, "file") != 0) {
+                fail_msg(err_buf, err_cap, line_no, "unknown key in [policy] (expected file)");
+                ok = 0; break;
+            }
+            if (has_parent_escape(val)) {
+                fail_msg(err_buf, err_cap, line_no, "policy.file must stay inside the package directory");
+                ok = 0; break;
+            }
         } else {
-            fail_msg(err_buf, err_cap, line_no, "key outside [package] or [dependencies] section");
+            fail_msg(err_buf, err_cap, line_no, "key outside [package], [dependencies], or [policy] section");
             ok = 0; break;
         }
     }

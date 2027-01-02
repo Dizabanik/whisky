@@ -3414,18 +3414,25 @@ static void lm_emit_func_contracts(Arena *arena, FILE *out, const MirModule *mod
     char perr[256] = "";
     const char *req_s = fn->requires_expr ? fn->requires_expr : "true";
     const char *ens_s = fn->ensures_expr ? fn->ensures_expr : "true";
-    if (!dx_parse_and_check_v2(arena, mod, req_s, pvars, pc, 0, 0, 1, 0, &req_n, NULL, &esc, perr, sizeof(perr))) return;
-    if (!dx_parse_and_check_v2(arena, mod, ens_s, ok_qv, oqc, 0, 0, 1, v2, &ens_n, NULL, &esc, perr, sizeof(perr))) return;
-    if (fn->ensures_ok_expr &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, ok_qv, oqc, 0, 0, 1, v2, &ok_n, NULL, &esc, perr, sizeof(perr))) return;
-    if (fn->ensures_err_expr &&
-        !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, err_qv, eqc, 0, 0, 1, v2, &err_n, NULL, &esc, perr, sizeof(perr))) return;
+    if (!dx_parse_and_check_v2(arena, mod, req_s, pvars, pc, 0, 0, 1, 0, &req_n, NULL, &esc, perr, sizeof(perr)) ||
+        !dx_parse_and_check_v2(arena, mod, ens_s, ok_qv, oqc, 0, 0, 1, v2, &ens_n, NULL, &esc, perr, sizeof(perr)) ||
+        (fn->ensures_ok_expr &&
+         !dx_parse_and_check_v2(arena, mod, fn->ensures_ok_expr, ok_qv, oqc, 0, 0, 1, v2, &ok_n, NULL, &esc, perr, sizeof(perr))) ||
+        (fn->ensures_err_expr &&
+         !dx_parse_and_check_v2(arena, mod, fn->ensures_err_expr, err_qv, eqc, 0, 0, 1, v2, &err_n, NULL, &esc, perr, sizeof(perr)))) {
+        fprintf(out, "-- wky-contract-omitted %s: contract parse failed (%s)\n\n",
+                fn->name, perr[0] ? perr : "invalid contract expression");
+        return;
+    }
     const char *ub = NULL;
     if (!wky_lean_dx_all_bound(req_n, pvars, pc, &ub) ||
         !wky_lean_dx_all_bound(ens_n, ok_qv, oqc, &ub) ||
         (ok_n && !wky_lean_dx_all_bound(ok_n, ok_qv, oqc, &ub)) ||
-        (err_n && !wky_lean_dx_all_bound(err_n, err_qv, eqc, &ub)))
+        (err_n && !wky_lean_dx_all_bound(err_n, err_qv, eqc, &ub))) {
+        fprintf(out, "-- wky-contract-omitted %s: unbound identifier '%s' in Lean contract model\n\n",
+                fn->name, ub ? ub : "?");
         return;
+    }
 
     const char *sn = lm_safe_name(arena, fn->name);
     fprintf(out, "def %s_pre", sn);

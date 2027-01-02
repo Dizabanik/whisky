@@ -1764,11 +1764,56 @@ void dx_emit_smt_as(FILE *f, const DxNode *n, DxSort target, const char *var_pre
     dx_emit_smt_as_ex(f, n, target, var_prefix, substs, subst_count, 1);
 }
 
+static uint32_t dx_measure_bits(const DxNode *n) {
+    if (!n) return 1u;
+    if (n->kind == DX_INT) {
+        if (!n->has_uval_hi) {
+            if (n->uval == 0) return 1u;
+            return (uint32_t)(64 - __builtin_clzll(n->uval));
+        }
+        return (uint32_t)(128 - __builtin_clzll(n->uval_hi));
+    }
+    if (n->kind == DX_ITE) {
+        uint32_t l = dx_measure_bits(n->lhs), r = dx_measure_bits(n->rhs);
+        return l >= r ? l : r;
+    }
+    if (n->kind == DX_UNOP && n->op == DOP_NEG) {
+        uint32_t l = dx_measure_bits(n->lhs);
+        return l < 513u ? l + 1u : 513u;
+    }
+    if (n->kind == DX_BINOP && (n->op == DOP_ADD || n->op == DOP_SUB)) {
+        uint32_t l = dx_measure_bits(n->lhs), r = dx_measure_bits(n->rhs);
+        uint32_t m = l >= r ? l : r;
+        return m < 513u ? m + 1u : 513u;
+    }
+    DxSort s = effective_sort(n);
+    if (s.kind == DX_SORT_BV && s.width > 0)
+        return s.is_signed ? s.width : (s.width < 513u ? s.width + 1u : 513u);
+    return 66u;
+}
+
+int dx_measure_fits_66(const DxNode *n) {
+    return dx_measure_bits(n) <= 66u;
+}
+
 void dx_emit_smt_measure66(FILE *f, const DxNode *n, const char *var_prefix,
                            const DxSubst *substs, uint32_t subst_count) {
     if (!n) { fputs("(_ bv0 66)", f); return; }
     if (n->kind == DX_INT) {
-        fprintf(f, "(_ bv%llu 66)", (unsigned long long)n->uval);
+        if (!n->has_uval_hi) {
+            fprintf(f, "(_ bv%llu 66)", (unsigned long long)n->uval);
+        } else {
+            unsigned __int128 uv = (((unsigned __int128)n->uval_hi) << 64) |
+                                   (unsigned __int128)n->uval;
+            unsigned __int128 mask66 = (((unsigned __int128)1) << 66) - 1u;
+            unsigned __int128 v = uv & mask66;
+            char buf[48];
+            char *p = buf + sizeof(buf) - 1;
+            *p = '\0';
+            if (v == 0) *--p = '0';
+            else while (v > 0) { *--p = (char)('0' + (v % 10u)); v /= 10u; }
+            fprintf(f, "(_ bv%s 66)", p);
+        }
         return;
     }
     if (n->kind == DX_ITE) {

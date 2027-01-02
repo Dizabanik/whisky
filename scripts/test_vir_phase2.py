@@ -860,7 +860,31 @@ pub fn result<i32, i32> bad_vec_rb(mut vec<i32> v, bool fail) {
                   ["--vir-only"])
     assert r.returncode != 0, (r.stdout, r.stderr)
 
-    print("  [ok] Vir --vir-only Phase 2 regressions (VIR-C2/C3/C8/C9, VIR-M3/M19)")
+    # VIR-H3: contradictory param @refinement / struct @inv WITHOUT @requires must fail closed.
+    r_h3 = run_still(td, "v_p2_h3_contra.wky",
+                     "@inv(lo > hi && lo <= hi)\nstruct BadInv { i32 lo; i32 hi; }\n@no_abort\npub fn i32 f(BadInv b) { return b.lo; }\n",
+                     ["--vir-only"])
+    assert r_h3.returncode != 0 and "contradictory" in r_h3.stderr, (r_h3.stdout, r_h3.stderr)
+
+    # VIR-H10: div0 inside @ensures_ok, @ensures_err, and @decreases fails definedness check.
+    r_h10_ok = run_still(td, "v_p2_h10_ok.wky",
+                         "@ensures_ok((1 / x) == 1)\npub fn result<i32, i32> f(i32 x) { return ok(x); }\n",
+                         ["--vir-only"])
+    assert r_h10_ok.returncode != 0, (r_h10_ok.stdout, r_h10_ok.stderr)
+
+    r_h10_err = run_still(td, "v_p2_h10_err.wky",
+                          "@ensures_err((1 / x) == 1)\npub fn result<i32, i32> f(i32 x) { return err(x); }\n",
+                          ["--vir-only"])
+    assert r_h10_err.returncode != 0, (r_h10_err.stdout, r_h10_err.stderr)
+
+    # DX-C15: measure expression exceeding 66-bit BV width fails closed in BV mode.
+    r_m66 = run_still(td, "v_p2_m66.wky",
+                      "@max_depth(10)\n@no_abort\n@decreases(a + b + c)\n"
+                      "pub fn u64 rec(u64 a, u64 b, u64 c) { if (a == 0) { return 0; } return rec(a - 1, b, c); }\n",
+                      ["--vir-only"])
+    assert r_m66.returncode != 0 and "66-bit" in r_m66.stderr, (r_m66.stdout, r_m66.stderr)
+
+    print("  [ok] Vir --vir-only Phase 2 regressions (VIR-C2/C3/C8/C9/H3/H10, VIR-M3/M19, DX-C15)")
 
 
 def main():

@@ -261,6 +261,8 @@ int dx_sorts_equal(DxSort a, DxSort b);
  * and runtime checked-entry/invariant/refinement codegen so guards never drift. */
 uint32_t dx_lit_min_bits(uint64_t v);
 uint32_t dx_clamp_math_w(uint32_t w);
+int dx_expr_math_width_ok(const DxNode *n, uint32_t max_bits);
+int dx_measure_fits_66(const DxNode *n);
 DxSort dx_math_bv_sort(const DxNode *n);
 DxSort dx_math_cmp_sort(const DxNode *l, const DxNode *r);
 

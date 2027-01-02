@@ -509,6 +509,30 @@ def main():
             assert not (lfdir / ".wky-cache").exists()
         print("  [ok] wky --lean-fallback defaults, overrides, fail-closed routing, and lean_models cache clear")
 
+        # 16. wky.toml [policy] file and [dependencies] parsing (valid + malformed rejected)
+        tp = td / "toml_pol"
+        tp.mkdir()
+        (tp / "custom_pol.toml").write_text('owner = "sec #1"\nmax_stack_bytes = 64\nallow_trusted_extern = false\n')
+        (tp / "wky.toml").write_text(
+            '[package]\nname = "tp"\nversion = "0.1.0"\nkind = "bin"\nentry = "main.wky"\n'
+            '[policy]\nfile = "custom_pol.toml"\n'
+            '[dependencies]\nhelper = { path = "../helper" }\n'
+        )
+        (tp / "main.wky").write_text("@no_abort\npub fn i32 main() { return 0; }\n")
+        if has_tools:
+            rp = run_cmd([wky, "release", "-v"], cwd=tp)
+            assert rp.returncode == 0 and "custom_pol.toml" in rp.stderr, (rp.returncode, rp.stdout, rp.stderr)
+        bad_tp = td / "toml_bad_dep"
+        bad_tp.mkdir()
+        (bad_tp / "wky.toml").write_text(
+            '[package]\nname = "bt"\nversion = "0.1.0"\nentry = "main.wky"\n'
+            '[dependencies]\nbad = 123\n'
+        )
+        (bad_tp / "main.wky").write_text("pub fn i32 main() { return 0; }\n")
+        rb_dep = run_cmd([wky, "check"], cwd=bad_tp)
+        assert rb_dep.returncode != 0 and "malformed [dependencies]" in rb_dep.stderr, (rb_dep.stdout, rb_dep.stderr)
+        print("  [ok] wky.toml [policy] file + [dependencies] parsing and validation")
+
     print("All wky CLI tests passed.")
 
 

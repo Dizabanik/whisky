@@ -1059,6 +1059,11 @@ def test_asm_gate_dit_and_scrub():
                 "add x8, x0, x1\ncbz x2, .Lgpr_early\nmov x8, xzr\nret\n"
                 ".Lgpr_early:\nret\n"
             ), False),
+            # Negative (j): unverified bl helper call inside @secret
+            ("secret_helper_bl", (
+                "msr DIT, #1\nisb\n"
+                "bl _helper\nret\n"
+            ), False),
             # Positive: caller-saved GPR x8 scrubbed before ret
             ("clean_gpr_x8", (
                 "msr DIT, #1\nisb\n"

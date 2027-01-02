@@ -624,6 +624,7 @@ static int run_single_target(const WkyOpts *o, const WkyProject *proj, const cha
 
     /* Artifact isolation & depfile path inside .wky-build/. */
     uint64_t key_h = wky_fnv1a64(entry_owned, strlen(entry_owned));
+    if (out_owned) key_h ^= wky_fnv1a64(out_owned, strlen(out_owned)) * 1099511628211ULL;
     const char *tag = is_release_cmd ? "release" : (is_test_cmd ? "test" : (is_run_cmd ? "run" : "build"));
     char *dep_path = NULL;
     char *stamp_path = NULL;

@@ -51,6 +51,7 @@ VirValidateStatus vir_validate_manifest(const VirObligation *expected,
             return VIR_VAL_STALE_EVIDENCE;
         }
         if (em->kind != ex->kind || em->block_id != ex->block_id || em->inst_idx != ex->inst_idx ||
+            em->is_req_def != ex->is_req_def ||
             (ex->decl_limit > 0 && em->decl_limit != ex->decl_limit) ||
             em->op != ex->op || em->sub_op != ex->sub_op || em->bit_width != ex->bit_width ||
             em->is_signed != ex->is_signed ||
@@ -146,7 +147,7 @@ char *vir_emit_smt2_obligation(Arena *arena, const VirFunc *vf, const VirObligat
     FILE *f = open_memstream(&buf, &sz);
     if (!f) return arena_strdup(arena, "");
     uint32_t dlim = (ob->decl_limit > 0 && ob->decl_limit <= vf->decl_count) ? ob->decl_limit : vf->decl_count;
-    if (ob->assumption_mask == VIR_ASSUME_NONE && ob->inst_idx >= 1000u && vf->req_decl_count > 0)
+    if (ob->is_req_def && vf->req_decl_count > 0)
         dlim = vf->req_decl_count - 1u; /* check @requires definedness BEFORE asserting @requires */
     fprintf(f, "(set-logic %s)\n", vir_select_logic_lim(vf, dlim, ob->predicate));
     for (uint32_t i = 0; i < dlim; ++i)
@@ -173,8 +174,8 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
                                                  vf.mir_sha256, 0, err_buf, err_cap);
     if (vs != VIR_VAL_OK) return 0;
 
-    /* §3.2 Contradictory precondition check: prove @requires is NOT identically false! */
-    if (fn->requires_expr && fn->requires_expr[0]) {
+    /* §3.2 Contradictory entry assumptions check: prove @requires / @refinement / struct @inv is NOT unsat! */
+    if (vf.has_entry_assumptions) {
         char *buf = NULL; size_t sz = 0;
         FILE *sf = open_memstream(&buf, &sz);
         if (sf) {
@@ -189,8 +190,8 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
             free(buf);
             if (sst == WKY_ALETHE_OK) {
                 snprintf(err_buf, err_cap,
-                         "vir: [contradictory_assumptions] '%s' has contradictory/unsatisfiable @requires(%s) (certified unsat)",
-                         fn->name, fn->requires_expr);
+                         "vir: [contradictory_assumptions] '%s' has contradictory/unsatisfiable entry assumptions (@requires/@refinement/@inv certified unsat)",
+                         fn->name);
                 if (out_vf) *out_vf = vf;
                 return 0;
             }
@@ -198,8 +199,8 @@ int vir_verify_func_strict(Arena *arena, const MirModule *mod, const MirFunc *fn
                 const char *cat = (strstr(serr, "timed out") || strstr(serr, "timeout") || strstr(serr, "unknown"))
                                       ? "solver_limit" : "invalid_certificate";
                 snprintf(err_buf, err_cap,
-                         "vir: [%s] '%s' could not verify @requires(%s) satisfiability (fail-closed): %s",
-                         cat, fn->name, fn->requires_expr, serr);
+                         "vir: [%s] '%s' could not verify entry assumptions satisfiability (fail-closed): %s",
+                         cat, fn->name, serr);
                 if (out_vf) *out_vf = vf;
                 return 0;
             }

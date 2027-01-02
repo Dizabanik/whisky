@@ -60,6 +60,61 @@ uint32_t dx_clamp_math_w(uint32_t w) {
     return w > 512u ? 512u : (w == 0 ? 1u : w);
 }
 
+static uint32_t dx_math_raw_width_rec(const DxNode *n, uint32_t max_bits, int *ok_out) {
+    if (!n || !*ok_out) return 1u;
+    if (n->kind == DX_INT) {
+        if (n->sort.kind == DX_SORT_BV && n->sort.width) return n->sort.width;
+        return dx_lit_min_bits_node(n);
+    }
+    if (n->kind == DX_VAR || n->kind == DX_FIELD || n->kind == DX_INDEX) {
+        DxSort s = effective_sort(n);
+        return (s.kind == DX_SORT_BV && s.width) ? s.width : 64u;
+    }
+    if (n->kind == DX_CAST) {
+        uint32_t w = (n->sort.kind == DX_SORT_BV && n->sort.width) ? n->sort.width : 64u;
+        (void)dx_math_raw_width_rec(n->lhs, max_bits, ok_out);
+        if (w > max_bits) *ok_out = 0;
+        return w;
+    }
+    if (n->kind == DX_ITE) {
+        (void)dx_math_raw_width_rec(n->cond, max_bits, ok_out);
+        uint32_t lw = dx_math_raw_width_rec(n->lhs, max_bits, ok_out);
+        uint32_t rw = dx_math_raw_width_rec(n->rhs, max_bits, ok_out);
+        uint32_t r = lw >= rw ? lw : rw;
+        if (r > max_bits) *ok_out = 0;
+        return r;
+    }
+    if (n->kind == DX_UNOP) {
+        uint32_t lw = dx_math_raw_width_rec(n->lhs, max_bits, ok_out);
+        uint32_t r = (n->op == DOP_NEG && !n->is_wrap) ? lw + 2u : lw;
+        if (r > max_bits) *ok_out = 0;
+        return r;
+    }
+    if (n->kind == DX_BINOP) {
+        uint32_t lw = dx_math_raw_width_rec(n->lhs, max_bits, ok_out);
+        uint32_t rw = dx_math_raw_width_rec(n->rhs, max_bits, ok_out);
+        if (n->is_wrap || n->op == DOP_BAND || n->op == DOP_BOR || n->op == DOP_BXOR ||
+            n->op == DOP_SHL || n->op == DOP_SHR ||
+            n->op == DOP_EQ || n->op == DOP_NE || n->op == DOP_LT || n->op == DOP_LE ||
+            n->op == DOP_GT || n->op == DOP_GE || n->op == DOP_AND || n->op == DOP_OR) {
+            return lw >= rw ? lw : rw;
+        }
+        uint32_t r = (n->op == DOP_MUL) ? (lw + rw + 2u) : ((lw >= rw ? lw : rw) + 2u);
+        if (r > max_bits) *ok_out = 0;
+        return r;
+    }
+    (void)dx_math_raw_width_rec(n->cond, max_bits, ok_out);
+    (void)dx_math_raw_width_rec(n->lhs, max_bits, ok_out);
+    (void)dx_math_raw_width_rec(n->rhs, max_bits, ok_out);
+    return 64u;
+}
+
+int dx_expr_math_width_ok(const DxNode *n, uint32_t max_bits) {
+    int ok = 1;
+    (void)dx_math_raw_width_rec(n, max_bits, &ok);
+    return ok;
+}
+
 /* Exact non-overflowing BV sort implementing D2 mathematical integer semantics
  * inside pure QF_BV (no wraparound on +, -, *, unary -, /, %, comparisons).
  * Explicit wrap_add/wrap_sub/wrap_mul and bitwise ops remain exact machine BV. */

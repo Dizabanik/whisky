@@ -101,6 +101,7 @@ typedef struct {
     const char *predicate;      /* canonical required proposition */
     uint32_t assumption_mask;   /* bitmask of VIR_ASSUME_* */
     uint32_t decl_limit;        /* decls prefix visible at obligation point (prevents post-call ensures leakage) */
+    int is_req_def;             /* 1 iff @requires definedness check (must run before asserting @requires) */
     char mir_sha256[65];        /* SHA-256 binding obligation to typed MirFunc */
     VirObStatus status;
     char proof_digest[65];      /* non-empty SHA-256 when VERIFIED_CPC_ETHOS */
@@ -110,6 +111,7 @@ typedef struct {
     const char *name;
     VirArithMode mode;
     int uses_arrays;
+    int has_entry_assumptions;  /* 1 iff @requires, param @refinement, or struct @inv asserted at entry */
     int depth_bound_proved;
     uint32_t ssa_count;
     char mir_sha256[65];
